@@ -2,9 +2,13 @@ name: PocketCEO AI Android CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
   pull_request:
-    branches: [ main, master ]
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
 jobs:
@@ -20,28 +24,37 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: "17"
           cache: gradle
+
+      - name: Verify Gradle wrapper files
+        shell: bash
+        run: |
+          test -f gradlew
+          test -f gradle/wrapper/gradle-wrapper.jar
+          test -f gradle/wrapper/gradle-wrapper.properties
 
       - name: Grant Gradle execute permission
         run: chmod +x gradlew
 
-      - name: Run Unit & Robolectric Tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+      - name: Run unit and Robolectric tests
+        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace --no-daemon
 
-      - name: Upload Test Reports on Failure or Success
+      - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: test-reports
           path: app/build/reports/tests/
+          if-no-files-found: ignore
 
-      - name: Upload Debug APK
+      - name: Upload debug APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: pocketceo-ai-debug-apk
           path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: ignore
