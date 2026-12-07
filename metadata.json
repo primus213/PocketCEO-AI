@@ -1,0 +1,6 @@
+{
+  "name": "PocketCEO AI",
+  "description": "AI-powered business operating platform with Fin the financial mascot, real-time analytics, offline-first ledger, and multi-module operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

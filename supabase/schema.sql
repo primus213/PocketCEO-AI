@@ -1,0 +1,58 @@
+-- PocketCEO AI Supabase PostgreSQL Schema & Row-Level Security
+-- Run this in your Supabase SQL Editor (https://supabase.com/dashboard/project/dhoswjxhgudhcvxnthwb/sql)
+
+create table if not exists public.pocketceo_events (
+    id uuid primary key default gen_random_uuid(),
+    user_id text not null,
+    event_type text not null,
+    summary text not null,
+    created_at timestamptz not null default now()
+);
+
+create table if not exists public.pocketceo_transactions (
+    id text primary key,
+    user_id text not null,
+    title text not null,
+    tx_type text not null,
+    category text not null,
+    amount double precision not null default 0,
+    status text not null,
+    counterparty text,
+    notes text,
+    updated_at timestamptz not null default now()
+);
+
+create table if not exists public.pocketceo_products (
+    id text primary key,
+    user_id text not null,
+    name text not null,
+    sku text not null,
+    category text not null,
+    supplier text not null default '',
+    warehouse text not null default 'Main',
+    cost_price double precision not null default 0,
+    sell_price double precision not null default 0,
+    stock_qty bigint not null default 0,
+    low_stock_threshold bigint not null default 5,
+    updated_at timestamptz not null default now()
+);
+
+alter table public.pocketceo_events enable row level security;
+alter table public.pocketceo_transactions enable row level security;
+alter table public.pocketceo_products enable row level security;
+
+-- Lock down direct public reads; if you authenticate users with Supabase Auth JWTs,
+-- replace these policies with: auth.uid()::text = user_id
+create policy "pocketceo_events_insert_own" on public.pocketceo_events
+    for insert with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_events_select_own" on public.pocketceo_events
+    for select using (auth.uid()::text = user_id);
+
+create policy "pocketceo_transactions_own" on public.pocketceo_transactions
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_products_own" on public.pocketceo_products
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);

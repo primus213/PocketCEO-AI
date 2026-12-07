@@ -1,0 +1,133 @@
+{
+  "entities": {
+    "BusinessProfile": {
+      "title": "BusinessProfile",
+      "description": "Authenticated user's business profile and preferences.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "businessName": { "type": "string" },
+        "currencySymbol": { "type": "string" },
+        "taxRatePercent": { "type": "number" },
+        "subscriptionTier": { "type": "string", "enum": ["FREE", "PRO", "BUSINESS", "ENTERPRISE"] },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "businessName", "currencySymbol", "taxRatePercent", "subscriptionTier", "createdAt", "updatedAt"]
+    },
+    "BusinessTransaction": {
+      "title": "BusinessTransaction",
+      "description": "Financial transaction, invoice, quotation, budget, or loan record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "txType": { "type": "string", "enum": ["INCOME", "EXPENSE", "INVOICE", "QUOTATION", "BUDGET", "LOAN"] },
+        "category": { "type": "string" },
+        "amount": { "type": "number" },
+        "status": { "type": "string", "enum": ["PAID", "PENDING", "OVERDUE", "DRAFT"] },
+        "counterparty": { "type": "string" },
+        "notes": { "type": "string" },
+        "dueDateMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "title", "txType", "category", "amount", "status", "createdAt", "updatedAt"]
+    },
+    "InventoryProduct": {
+      "title": "InventoryProduct",
+      "description": "Inventory product with pricing, stock levels, supplier, and warehouse.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "sku": { "type": "string" },
+        "category": { "type": "string" },
+        "supplier": { "type": "string" },
+        "warehouse": { "type": "string" },
+        "costPrice": { "type": "number" },
+        "sellPrice": { "type": "number" },
+        "stockQty": { "type": "integer" },
+        "lowStockThreshold": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "name", "sku", "category", "supplier", "warehouse", "costPrice", "sellPrice", "stockQty", "lowStockThreshold", "createdAt", "updatedAt"]
+    },
+    "CustomerRecord": {
+      "title": "CustomerRecord",
+      "description": "CRM customer profile, loyalty points, and total spend.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "loyaltyPoints": { "type": "integer" },
+        "totalSpent": { "type": "number" },
+        "notes": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "name", "email", "phone", "loyaltyPoints", "totalSpent", "createdAt", "updatedAt"]
+    },
+    "EmployeeRecord": {
+      "title": "EmployeeRecord",
+      "description": "Employee profile, payroll, shift, attendance, and performance score.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string" },
+        "salaryMonthly": { "type": "number" },
+        "shift": { "type": "string" },
+        "attendanceStatus": { "type": "string", "enum": ["PRESENT", "REMOTE", "LEAVE", "ABSENT"] },
+        "performanceScore": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "name", "role", "salaryMonthly", "shift", "attendanceStatus", "performanceScore", "createdAt", "updatedAt"]
+    },
+    "BusinessAlert": {
+      "title": "BusinessAlert",
+      "description": "Fin insight notification, low stock alert, invoice reminder, or activity log.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "message": { "type": "string" },
+        "alertType": { "type": "string", "enum": ["LOW_STOCK", "INVOICE_DUE", "TAX_DEADLINE", "FIN_INSIGHT", "ACTIVITY_LOG"] },
+        "readFlag": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "title", "message", "alertType", "readFlag", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/BusinessProfile" },
+      "description": "User business configuration document"
+    },
+    "/users/{userId}/transactions/{txId}": {
+      "schema": { "$ref": "#/entities/BusinessTransaction" },
+      "description": "User-scoped financial and sales transactions"
+    },
+    "/users/{userId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/InventoryProduct" },
+      "description": "User-scoped inventory products"
+    },
+    "/users/{userId}/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerRecord" },
+      "description": "User-scoped CRM customer profiles"
+    },
+    "/users/{userId}/employees/{employeeId}": {
+      "schema": { "$ref": "#/entities/EmployeeRecord" },
+      "description": "User-scoped staff and payroll records"
+    },
+    "/users/{userId}/alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/BusinessAlert" },
+      "description": "User-scoped Fin alerts and activity logs"
+    }
+  }
+}
