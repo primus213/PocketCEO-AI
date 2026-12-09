@@ -13,7 +13,7 @@ on:
 
 jobs:
   build-and-test:
-    name: Test & Build APK
+    name: Build APK & Run Tests
     runs-on: ubuntu-latest
 
     steps:
@@ -26,30 +26,29 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Accept Android SDK licenses
+      - name: Configure Android SDK & accept licenses
         shell: bash
         run: |
           set +o pipefail
-          SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
-          if [ -x "$SDKMANAGER" ]; then
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          mkdir -p "$SDK_ROOT/licenses"
+          printf "\n24333f8a63b6825ea9c5514f83c2829b004d1fee" > "$SDK_ROOT/licenses/android-sdk-license"
+          printf "\n84831b9409646a918e30573bab4c9c91346d8abd" > "$SDK_ROOT/licenses/android-sdk-preview-license"
+          printf "\n859f317696f67ef3d7f30a50a5560e7834b43903" > "$SDK_ROOT/licenses/android-sdk-arm-dbt-license"
+          printf "\n33b6a2b64607f11b759f320ef9dff4ae5c47d97a" > "$SDK_ROOT/licenses/google-gdk-license"
+          SDKMANAGER="$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)"
+          if [ -z "$SDKMANAGER" ] && command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          fi
+          if [ -n "$SDKMANAGER" ]; then
             yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+            "$SDKMANAGER" "platforms;android-36.1" "build-tools;36.0.0" || true
           fi
 
-      - name: Set up Gradle
+      - name: Set up Gradle cache
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "9.3.1"
-
-      - name: Bootstrap Gradle wrapper if missing
-        shell: bash
-        run: |
-          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
-            gradle wrapper --gradle-version 9.3.1
-          fi
-          chmod +x gradlew
 
       - name: Provision debug keystore and environment defaults
         shell: bash
@@ -58,7 +57,7 @@ jobs:
             if [ -f debug.keystore.base64 ]; then
               base64 --decode debug.keystore.base64 > debug.keystore
             else
-              keytool -genkeypair -v -keystore debug.keystore -storepass android \
+              keytool -genkeypair -noprompt -keystore debug.keystore -storepass android \
                 -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
                 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
             fi
@@ -67,11 +66,22 @@ jobs:
             cp .env.example .env
           fi
 
-      - name: Run unit and Robolectric tests
-        run: ./gradlew testDebugUnitTest --stacktrace --no-daemon
+      - name: Ensure Gradle wrapper is executable
+        shell: bash
+        run: |
+          if [ ! -f gradlew ] || [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            curl -fsSL https://services.gradle.org/distributions/gradle-9.3.1-bin.zip -o /tmp/gradle-9.3.1-bin.zip
+            unzip -q /tmp/gradle-9.3.1-bin.zip -d /tmp/gradle-bootstrap
+            /tmp/gradle-bootstrap/gradle-9.3.1/bin/gradle wrapper --gradle-version 9.3.1 --no-daemon
+            rm -rf /tmp/gradle-9.3.1-bin.zip /tmp/gradle-bootstrap
+          fi
+          chmod +x gradlew
 
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace --no-daemon
+        run: ./gradlew assembleDebug --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" -Dorg.gradle.workers.max=2
+
+      - name: Run unit and Robolectric tests
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" -Dorg.gradle.workers.max=2
 
       - name: Build signed release APK (when signing secrets are configured)
         shell: bash
@@ -83,19 +93,11 @@ jobs:
           if [ -n "$KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 --decode > "${{ github.workspace }}/release-upload-key.jks"
             export KEYSTORE_PATH="${{ github.workspace }}/release-upload-key.jks"
-            ./gradlew assembleRelease --stacktrace --no-daemon
+            ./gradlew assembleRelease --no-daemon --stacktrace -Dorg.gradle.jvmargs="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8" -Dorg.gradle.workers.max=2
             rm -f "${{ github.workspace }}/release-upload-key.jks"
           else
             echo "Skipping signed release APK (KEYSTORE_BASE64 / STORE_PASSWORD / KEY_PASSWORD secrets not set)."
           fi
-
-      - name: Upload test reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-reports
-          path: app/build/reports/tests/
-          if-no-files-found: ignore
 
       - name: Upload debug APK
         if: success()
@@ -111,4 +113,12 @@ jobs:
         with:
           name: pocketceo-ai-release-apk
           path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: app/build/reports/tests/
           if-no-files-found: ignore
