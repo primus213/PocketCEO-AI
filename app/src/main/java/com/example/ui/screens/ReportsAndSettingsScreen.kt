@@ -75,18 +75,30 @@ fun ReportsAndSettingsScreen(
     onSelectTheme: (ThemePreference) -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
-    onUpdateProfile: (String, String, Double, SubscriptionTier) -> Unit,
+    onUpdateProfile: (
+        ownerName: String,
+        businessName: String,
+        industry: String,
+        currency: String,
+        taxRate: Double,
+        monthlyGoal: Double,
+        tier: SubscriptionTier
+    ) -> Unit,
     onSyncNow: () -> Unit,
     onSignOut: () -> Unit
 ) {
     val context = LocalContext.current
     val cur = state.profile.currencySymbol
     val k = state.kpis
+    val ext = state.extendedProfile
     val estimatedTax = (k.netProfit.coerceAtLeast(0.0) * (state.profile.taxRatePercent / 100.0))
 
+    var ownerName by remember(ext.ownerName) { mutableStateOf(ext.ownerName) }
     var businessName by remember(state.profile.businessName) { mutableStateOf(state.profile.businessName) }
+    var industry by remember(ext.industry) { mutableStateOf(ext.industry) }
     var currency by remember(state.profile.currencySymbol) { mutableStateOf(state.profile.currencySymbol) }
     var taxRate by remember(state.profile.taxRatePercent) { mutableStateOf(state.profile.taxRatePercent.toString()) }
+    var monthlyGoal by remember(ext.monthlyGoal) { mutableStateOf(ext.monthlyGoal.toInt().toString()) }
     var selectedTier by remember(state.profile.subscriptionTier) { mutableStateOf(state.profile.tierEnum()) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
 
@@ -118,7 +130,8 @@ fun ReportsAndSettingsScreen(
         item {
             Text(
                 text = "Reports, Security & Hub",
-                style = MaterialTheme.typography.headlineMedium
+                style = MaterialTheme.typography.headlineMedium,
+                fontWeight = FontWeight.Bold
             )
         }
 
@@ -310,18 +323,39 @@ fun ReportsAndSettingsScreen(
             }
         }
 
-        // Workspace Profile & Subscription Plans
+        // Account Profile, Workspace & Subscription Plans
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Business Workspace & Plan", style = MaterialTheme.typography.titleMedium)
+                    Text("Founder Profile, Business & Plan", style = MaterialTheme.typography.titleMedium)
+                    if (ext.email.isNotBlank()) {
+                        Text(
+                            text = "Account: ${ext.email}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    OutlinedTextField(
+                        value = ownerName,
+                        onValueChange = { ownerName = it },
+                        label = { Text("Founder / CEO Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
                     OutlinedTextField(
                         value = businessName,
                         onValueChange = { businessName = it },
                         label = { Text("Business Name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = industry,
+                        onValueChange = { industry = it },
+                        label = { Text("Industry Sector") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -342,6 +376,14 @@ fun ReportsAndSettingsScreen(
                             modifier = Modifier.weight(1f)
                         )
                     }
+                    OutlinedTextField(
+                        value = monthlyGoal,
+                        onValueChange = { monthlyGoal = it },
+                        label = { Text("Monthly Revenue Goal ($currency)") },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
 
                     Text("Subscription Tier", style = MaterialTheme.typography.labelLarge)
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -366,15 +408,18 @@ fun ReportsAndSettingsScreen(
                     Button(
                         onClick = {
                             onUpdateProfile(
+                                ownerName,
                                 businessName,
+                                industry,
                                 currency.ifBlank { "$" },
                                 taxRate.toDoubleOrNull() ?: 15.0,
+                                monthlyGoal.toDoubleOrNull() ?: 10_000.0,
                                 selectedTier
                             )
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Save Workspace Settings")
+                        Text("Save Profile & Workspace Settings")
                     }
                 }
             }
@@ -389,7 +434,7 @@ fun ReportsAndSettingsScreen(
                 ) {
                     Text("Contact & Support", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "Developed by Vincent Ganiza (Traxxion Tech)",
+                        text = "Developed by Vincent Ganiza (Traxxion Tech) · Founder of PocketCEO LLC",
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -447,12 +492,12 @@ fun ReportsAndSettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "PocketCEO AI protects your financial ledger using Google Sign-In isolation, Firebase App Check, TLS in-transit encryption, and local SQLite persistence.",
+                        text = "PocketCEO AI protects your financial ledger using Google Sign-In & Supabase Auth isolation, Firebase App Check, TLS encryption, and local SQLite persistence.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
                         text = "• Data Portability: Export full records anytime via PDF, Excel, or CSV.\n" +
-                            "• AI Processing: Prompts sent to Fin use Firebase AI Logic without third-party ad tracking.\n" +
+                            "• AI Processing: Prompts sent to Fin use secure execution without third-party ad tracking.\n" +
                             "• Account & Deletion Requests: Contact traxxiontech@gmail.com or visit traxxiontech.com.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

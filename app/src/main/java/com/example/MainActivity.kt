@@ -29,6 +29,7 @@ import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.Storefront
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -41,7 +42,6 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -50,6 +50,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -71,13 +72,16 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.example.data.ai.FinAiRepository
 import com.example.data.local.AppDatabase
+import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
 import com.example.data.remote.SupabaseMirrorClient
+import com.example.data.remote.SupabaseUserSession
 import com.example.data.repository.BusinessRepository
 import com.example.security.BiometricLockHelper
 import com.example.security.FinNotificationHelper
 import com.example.security.configureAppCheck
 import com.example.ui.auth.AuthScreen
+import com.example.ui.auth.ProfileSetupScreen
 import com.example.ui.auth.signOut
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.FinAiScreen
@@ -90,7 +94,6 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.auth
-import androidx.compose.runtime.withFrameNanos
 import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
@@ -149,7 +152,7 @@ class MainActivity : FragmentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    AppNavigation(activity = this@MainActivity)
+                    AppNavigation(activity = this@MainActivity, preferences = prefs)
                 }
             }
         }
@@ -159,17 +162,26 @@ class MainActivity : FragmentActivity() {
 @Composable
 fun AppNavigation(
     activity: FragmentActivity,
+    preferences: PreferencesManager,
     auth: FirebaseAuth = Firebase.auth
 ) {
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
-    val user = currentUser
+    val firebaseUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val supabaseSession by preferences.supabaseSession.collectAsStateWithLifecycle(initialValue = null)
 
-    if (user == null) {
+    val activeUserId = firebaseUser?.uid ?: supabaseSession?.userId
+    val activeEmail = firebaseUser?.email ?: supabaseSession?.email.orEmpty()
+    val activeDisplayName = firebaseUser?.displayName ?: supabaseSession?.fullName.orEmpty()
+
+    if (activeUserId == null) {
         AuthScreen(onAuthSuccess = {})
     } else {
-        key(user.uid) {
+        key(activeUserId) {
             PocketCeoApp(
-                currentUserId = user.uid,
+                currentUserId = activeUserId,
+                currentUserEmail = activeEmail,
+                currentUserDisplayName = activeDisplayName,
+                supabaseSession = supabaseSession,
+                preferences = preferences,
                 activity = activity
             )
         }
@@ -179,6 +191,10 @@ fun AppNavigation(
 @Composable
 fun PocketCeoApp(
     currentUserId: String,
+    currentUserEmail: String,
+    currentUserDisplayName: String,
+    supabaseSession: SupabaseUserSession?,
+    preferences: PreferencesManager,
     activity: FragmentActivity
 ) {
     val context = LocalContext.current
@@ -195,23 +211,33 @@ fun PocketCeoApp(
                 val databaseId = app.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(databaseId)
                 val dao = AppDatabase.getInstance(app).pocketDao()
-                val repo = BusinessRepository(db = db, dao = dao)
+                val tokenProvider: () -> String? = { supabaseSession?.accessToken }
+                val repo = BusinessRepository(
+                    db = db,
+                    dao = dao,
+                    supabaseTokenProvider = tokenProvider
+                )
                 PocketCeoViewModel(
                     repository = repo,
                     aiRepository = FinAiRepository(),
                     preferences = PreferencesManager(app),
                     supabaseMirror = SupabaseMirrorClient(),
-                    currentUserId = currentUserId
+                    currentUserId = currentUserId,
+                    supabaseBearerTokenProvider = tokenProvider
                 )
             }
         }
     )
 
+    val isProfileSetupDone by viewModel.isProfileSetupDone.collectAsStateWithLifecycle()
+    val extendedProfile by viewModel.extendedProfileFlow.collectAsStateWithLifecycle()
+    val isSavingProfile by viewModel.isSavingProfile.collectAsStateWithLifecycle()
     val workspaceState by viewModel.workspaceState.collectAsStateWithLifecycle()
     val themePreference by viewModel.themePreference.collectAsStateWithLifecycle()
     val biometricEnabled by viewModel.biometricLockEnabled.collectAsStateWithLifecycle()
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
     val onboardingSeen by viewModel.onboardingSeen.collectAsStateWithLifecycle()
+    val finFontStyle by viewModel.finFontStyle.collectAsStateWithLifecycle()
     val selectedFinRole by viewModel.selectedFinRole.collectAsStateWithLifecycle()
     val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
     val streamingReply by viewModel.streamingReply.collectAsStateWithLifecycle()
@@ -280,6 +306,41 @@ fun PocketCeoApp(
             }
         }
         return
+    }
+
+    // Gate new accounts behind Profile Setup Screen until completed
+    when (isProfileSetupDone) {
+        null -> {
+            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            return
+        }
+        false -> {
+            val prefilledProfile = remember(extendedProfile, currentUserDisplayName, currentUserEmail) {
+                ExtendedAccountProfile(
+                    ownerName = extendedProfile.ownerName.ifBlank { currentUserDisplayName },
+                    businessName = extendedProfile.businessName,
+                    industry = extendedProfile.industry,
+                    currencySymbol = extendedProfile.currencySymbol,
+                    taxRatePercent = extendedProfile.taxRatePercent,
+                    monthlyGoal = extendedProfile.monthlyGoal,
+                    subscriptionTier = extendedProfile.subscriptionTier,
+                    email = extendedProfile.email.ifBlank { currentUserEmail }
+                )
+            }
+            ProfileSetupScreen(
+                initialEmail = currentUserEmail,
+                initialProfile = prefilledProfile,
+                isSaving = isSavingProfile,
+                onCompleteSetup = viewModel::completeProfileSetup,
+                onSignOut = {
+                    signOut(credentialManager, preferences, scope)
+                }
+            )
+            return
+        }
+        true -> Unit
     }
 
     val navController = rememberNavController()
@@ -400,13 +461,17 @@ fun PocketCeoApp(
                         composable(ROUTE_FIN_AI) {
                             FinAiScreen(
                                 selectedRole = selectedFinRole,
+                                fontStyle = finFontStyle,
                                 messages = chatMessages,
                                 streamingReply = streamingReply,
                                 isStreaming = isAiStreaming,
                                 errorMessage = aiChatError,
                                 planState = aiPlanState,
                                 onSelectRole = viewModel::selectFinRole,
+                                onSelectFontStyle = viewModel::setFinFontStyle,
                                 onAskFin = viewModel::askFin,
+                                onTogglePlanStep = viewModel::togglePlanStep,
+                                onClearChat = viewModel::clearChat,
                                 onGeneratePlan = viewModel::generateExecutiveActionPlan
                             )
                         }
@@ -459,7 +524,7 @@ fun PocketCeoApp(
                                 onUpdateProfile = viewModel::updateProfile,
                                 onSyncNow = viewModel::syncNow,
                                 onSignOut = {
-                                    signOut(credentialManager, scope)
+                                    signOut(credentialManager, preferences, scope)
                                 }
                             )
                         }

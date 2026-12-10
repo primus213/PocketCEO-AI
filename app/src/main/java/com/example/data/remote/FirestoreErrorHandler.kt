@@ -109,7 +109,40 @@ class SupabaseMirrorClient {
         }
     }
 
-    suspend fun pushAuditEvent(userId: String, eventType: String, summary: String): Result<Unit> =
+    suspend fun upsertProfile(
+        userId: String,
+        ownerName: String,
+        businessName: String,
+        industry: String,
+        currencySymbol: String,
+        taxRatePercent: Double,
+        monthlyGoal: Double,
+        subscriptionTier: String,
+        email: String?,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_profiles",
+        json = JSONObject().apply {
+            put("user_id", userId)
+            put("owner_name", ownerName)
+            put("business_name", businessName)
+            put("industry", industry)
+            put("currency_symbol", currencySymbol)
+            put("tax_rate_percent", taxRatePercent)
+            put("monthly_goal", monthlyGoal)
+            put("subscription_tier", subscriptionTier)
+            if (!email.isNullOrBlank()) put("email", email)
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun pushAuditEvent(
+        userId: String,
+        eventType: String,
+        summary: String,
+        bearerToken: String? = null
+    ): Result<Unit> =
         postJson(
             table = "pocketceo_events",
             json = JSONObject().apply {
@@ -117,7 +150,8 @@ class SupabaseMirrorClient {
                 put("event_type", eventType)
                 put("summary", summary)
             },
-            upsert = false
+            upsert = false,
+            bearerToken = bearerToken
         )
 
     suspend fun upsertTransaction(
@@ -128,7 +162,8 @@ class SupabaseMirrorClient {
         category: String,
         amount: Double,
         status: String,
-        counterparty: String?
+        counterparty: String?,
+        bearerToken: String? = null
     ): Result<Unit> = postJson(
         table = "pocketceo_transactions",
         json = JSONObject().apply {
@@ -141,7 +176,8 @@ class SupabaseMirrorClient {
             put("status", status)
             if (!counterparty.isNullOrBlank()) put("counterparty", counterparty)
         },
-        upsert = true
+        upsert = true,
+        bearerToken = bearerToken
     )
 
     suspend fun upsertProduct(
@@ -152,7 +188,8 @@ class SupabaseMirrorClient {
         category: String,
         costPrice: Double,
         sellPrice: Double,
-        stockQty: Long
+        stockQty: Long,
+        bearerToken: String? = null
     ): Result<Unit> = postJson(
         table = "pocketceo_products",
         json = JSONObject().apply {
@@ -165,18 +202,25 @@ class SupabaseMirrorClient {
             put("sell_price", sellPrice)
             put("stock_qty", stockQty)
         },
-        upsert = true
+        upsert = true,
+        bearerToken = bearerToken
     )
 
-    private suspend fun postJson(table: String, json: JSONObject, upsert: Boolean): Result<Unit> =
+    private suspend fun postJson(
+        table: String,
+        json: JSONObject,
+        upsert: Boolean,
+        bearerToken: String? = null
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             if (!isConfigured()) return@withContext Result.success(Unit)
             try {
+                val authBearer = bearerToken?.takeIf { it.isNotBlank() } ?: BuildConfig.SUPABASE_PUBLISHABLE_KEY
                 val prefer = if (upsert) "resolution=merge-duplicates,return=minimal" else "return=minimal"
                 val req = Request.Builder()
                     .url("${BuildConfig.SUPABASE_URL.trimEnd('/')}/rest/v1/$table")
                     .header("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
-                    .header("Authorization", "Bearer ${BuildConfig.SUPABASE_PUBLISHABLE_KEY}")
+                    .header("Authorization", "Bearer $authBearer")
                     .header("Prefer", prefer)
                     .post(json.toString().toRequestBody("application/json".toMediaType()))
                     .build()

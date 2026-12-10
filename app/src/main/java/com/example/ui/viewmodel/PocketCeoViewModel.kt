@@ -9,6 +9,7 @@ import com.example.data.ai.ExtractedReceipt
 import com.example.data.ai.FinActionPlan
 import com.example.data.ai.FinAiRepository
 import com.example.data.ai.FinRole
+import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
 import com.example.data.model.AlertType
 import com.example.data.model.AttendanceStatus
@@ -24,6 +25,8 @@ import com.example.data.model.TxType
 import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.repository.BusinessRepository
 import com.example.security.FinNotificationHelper
+import com.example.ui.components.FinFontStyle
+import com.example.ui.components.FinRichParser
 import com.example.ui.theme.ThemePreference
 import com.google.firebase.ai.type.Content
 import com.google.firebase.ai.type.content
@@ -37,6 +40,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -81,6 +85,7 @@ sealed interface ReceiptScanUiState {
 
 data class WorkspaceUiState(
     val profile: BusinessProfile = BusinessProfile(),
+    val extendedProfile: ExtendedAccountProfile = ExtendedAccountProfile(),
     val transactions: List<BusinessTransaction> = emptyList(),
     val products: List<InventoryProduct> = emptyList(),
     val customers: List<CustomerRecord> = emptyList(),
@@ -96,11 +101,14 @@ class PocketCeoViewModel(
     private val aiRepository: FinAiRepository,
     private val preferences: PreferencesManager,
     private val supabaseMirror: SupabaseMirrorClient,
-    private val currentUserId: String
+    private val currentUserId: String,
+    private val supabaseBearerTokenProvider: () -> String? = { null }
 ) : ViewModel() {
 
     private val _statusBanner = MutableStateFlow<String?>(null)
     private val _syncError = MutableStateFlow<String?>(null)
+    private val _isSavingProfile = MutableStateFlow(false)
+    val isSavingProfile: StateFlow<Boolean> = _isSavingProfile.asStateFlow()
 
     private val transactionsFlow = repository.observeTransactions(currentUserId)
         .catch { error ->
@@ -135,23 +143,45 @@ class PocketCeoViewModel(
     private val profileFlow = repository.observeProfile(currentUserId)
         .catch { error ->
             unwrapFirestoreError(error, "profile")
-            emit(BusinessProfile(userId = currentUserId))
+            emit(null)
         }
 
+    val extendedProfileFlow: StateFlow<ExtendedAccountProfile> = preferences.observeExtendedProfile(currentUserId)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), ExtendedAccountProfile())
+
+    val isProfileSetupDone: StateFlow<Boolean?> = preferences.isProfileSetupDone(currentUserId)
+        .map<Boolean, Boolean?> { it }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
+
     val workspaceState: StateFlow<WorkspaceUiState> = combine(
-        combine(profileFlow, transactionsFlow, productsFlow) { p, t, pr -> Triple(p, t, pr) },
+        combine(profileFlow, extendedProfileFlow, transactionsFlow, productsFlow) { p, ext, t, pr ->
+            listOf<Any?>(p, ext, t, pr)
+        },
         combine(customersFlow, employeesFlow, alertsFlow) { c, e, a -> Triple(c, e, a) },
         _syncError,
         _statusBanner
-    ) { left, right, err, banner ->
-        val profile = left.first ?: BusinessProfile(userId = currentUserId)
-        val txs = left.second
-        val products = left.third
+    ) { leftList, right, err, banner ->
+        @Suppress("UNCHECKED_CAST")
+        val remoteProfile = leftList[0] as BusinessProfile?
+        val extProfile = leftList[1] as ExtendedAccountProfile
+        @Suppress("UNCHECKED_CAST")
+        val txs = leftList[2] as List<BusinessTransaction>
+        @Suppress("UNCHECKED_CAST")
+        val products = leftList[3] as List<InventoryProduct>
+
+        val profile = remoteProfile ?: BusinessProfile(
+            userId = currentUserId,
+            businessName = extProfile.businessName,
+            currencySymbol = extProfile.currencySymbol,
+            taxRatePercent = extProfile.taxRatePercent,
+            subscriptionTier = extProfile.subscriptionTier.name
+        )
         val customers = right.first
         val employees = right.second
         val alerts = right.third
         WorkspaceUiState(
             profile = profile,
+            extendedProfile = extProfile,
             transactions = txs,
             products = products,
             customers = customers,
@@ -178,6 +208,10 @@ class PocketCeoViewModel(
 
     val onboardingSeen: StateFlow<Boolean> = preferences.onboardingSeen
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    val finFontStyle: StateFlow<FinFontStyle> = preferences.finFontStyle
+        .map { FinFontStyle.fromKey(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), FinFontStyle.SANS)
 
     // Fin AI States
     private val _selectedFinRole = MutableStateFlow(FinRole.CEO)
@@ -303,7 +337,8 @@ class PocketCeoViewModel(
         val lowStock = s.products.filter { it.isLowStock() }
             .joinToString(", ") { "${it.name} (${it.stockQty} left)" }
         return """
-            Business: ${s.profile.businessName} | Currency: $cur | Tax Rate: ${s.profile.taxRatePercent}%
+            Owner: ${s.extendedProfile.ownerName.ifBlank { "Entrepreneur" }} | Business: ${s.profile.businessName} | Industry: ${s.extendedProfile.industry}
+            Currency: $cur | Tax Rate: ${s.profile.taxRatePercent}% | Monthly Revenue Target: $cur${formatNum(s.extendedProfile.monthlyGoal)}
             Revenue Today: $cur${formatNum(k.revenueToday)} | Weekly: $cur${formatNum(k.weeklyRevenue)} | Total Revenue: $cur${formatNum(k.annualRevenue)}
             Expenses: $cur${formatNum(k.totalExpenses)} | Net Profit: $cur${formatNum(k.netProfit)} | Cash Flow: $cur${formatNum(k.cashFlow)}
             Outstanding Invoices: $cur${formatNum(k.outstandingInvoices)} | Inventory Value: $cur${formatNum(k.inventoryValue)}
@@ -315,6 +350,34 @@ class PocketCeoViewModel(
 
     fun selectFinRole(role: FinRole) {
         _selectedFinRole.value = role
+    }
+
+    fun setFinFontStyle(style: FinFontStyle) {
+        viewModelScope.launch {
+            preferences.setFinFontStyle(style.name)
+        }
+    }
+
+    fun clearChat() {
+        chatHistory.clear()
+        _chatMessages.value = emptyList()
+        _aiChatError.value = null
+    }
+
+    fun togglePlanStep(messageId: String, planBlockIndex: Int, itemIndex: Int) {
+        _chatMessages.update { list ->
+            list.map { msg ->
+                if (msg.id == messageId) {
+                    msg.copy(
+                        text = FinRichParser.togglePlanItemInRawText(
+                            rawText = msg.text,
+                            targetPlanIndex = planBlockIndex,
+                            targetItemIndex = itemIndex
+                        )
+                    )
+                } else msg
+            }
+        }
     }
 
     fun askFin(question: String) {
@@ -352,7 +415,7 @@ class PocketCeoViewModel(
                         it + FinChatMessage(
                             id = "f_${System.currentTimeMillis()}",
                             isUser = false,
-                            roleLabel = "Fin (${role.label})",
+                            roleLabel = "Fin · ${role.label}",
                             text = finalReply
                         )
                     }
@@ -408,6 +471,46 @@ class PocketCeoViewModel(
 
     fun resetReceiptScan() {
         _receiptScanState.value = ReceiptScanUiState.Idle
+    }
+
+    fun completeProfileSetup(profile: ExtendedAccountProfile, loadStarterTemplate: Boolean) {
+        if (_isSavingProfile.value) return
+        _isSavingProfile.value = true
+        viewModelScope.launch {
+            try {
+                preferences.saveExtendedProfile(currentUserId, profile, markSetupDone = true)
+                repository.ensureProfile(
+                    userId = currentUserId,
+                    businessName = profile.businessName,
+                    currencySymbol = profile.currencySymbol,
+                    taxRatePercent = profile.taxRatePercent,
+                    tier = profile.subscriptionTier
+                )
+                supabaseMirror.upsertProfile(
+                    userId = currentUserId,
+                    ownerName = profile.ownerName,
+                    businessName = profile.businessName,
+                    industry = profile.industry,
+                    currencySymbol = profile.currencySymbol,
+                    taxRatePercent = profile.taxRatePercent,
+                    monthlyGoal = profile.monthlyGoal,
+                    subscriptionTier = profile.subscriptionTier.name,
+                    email = profile.email,
+                    bearerToken = supabaseBearerTokenProvider()
+                )
+                if (loadStarterTemplate) {
+                    repository.seedStarterWorkspace(currentUserId)
+                    preferences.setOnboardingSeen(true)
+                }
+                _statusBanner.value = "Welcome ${profile.ownerName}! Workspace configured."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _statusBanner.value = "Profile saved locally (${e.localizedMessage ?: "offline"})"
+            } finally {
+                _isSavingProfile.value = false
+            }
+        }
     }
 
     fun recordTransaction(
@@ -599,11 +702,42 @@ class PocketCeoViewModel(
         }
     }
 
-    fun updateProfile(businessName: String, currency: String, taxRate: Double, tier: SubscriptionTier) {
+    fun updateProfile(
+        ownerName: String,
+        businessName: String,
+        industry: String,
+        currency: String,
+        taxRate: Double,
+        monthlyGoal: Double,
+        tier: SubscriptionTier
+    ) {
         viewModelScope.launch {
-            repository.ensureProfile(currentUserId, businessName, currency, taxRate, tier)
+            val currentExt = workspaceState.value.extendedProfile
+            val updatedExt = currentExt.copy(
+                ownerName = ownerName.trim(),
+                businessName = businessName.trim().ifBlank { "My Business" },
+                industry = industry.trim().ifBlank { currentExt.industry },
+                currencySymbol = currency.trim().ifBlank { "$" },
+                taxRatePercent = taxRate.coerceIn(0.0, 100.0),
+                monthlyGoal = monthlyGoal.coerceAtLeast(100.0),
+                subscriptionTier = tier
+            )
+            preferences.saveExtendedProfile(currentUserId, updatedExt, markSetupDone = true)
+            repository.ensureProfile(currentUserId, updatedExt.businessName, updatedExt.currencySymbol, updatedExt.taxRatePercent, tier)
                 .onSuccess { _statusBanner.value = "Workspace profile saved" }
-                .onFailure { _statusBanner.value = it.localizedMessage ?: "Failed to save profile" }
+                .onFailure { _statusBanner.value = it.localizedMessage ?: "Saved locally" }
+            supabaseMirror.upsertProfile(
+                userId = currentUserId,
+                ownerName = updatedExt.ownerName,
+                businessName = updatedExt.businessName,
+                industry = updatedExt.industry,
+                currencySymbol = updatedExt.currencySymbol,
+                taxRatePercent = updatedExt.taxRatePercent,
+                monthlyGoal = updatedExt.monthlyGoal,
+                subscriptionTier = updatedExt.subscriptionTier.name,
+                email = updatedExt.email,
+                bearerToken = supabaseBearerTokenProvider()
+            )
         }
     }
 

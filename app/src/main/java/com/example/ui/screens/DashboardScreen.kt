@@ -5,31 +5,23 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
-import androidx.compose.material.icons.automirrored.rounded.TrendingUp
-import androidx.compose.material.icons.rounded.AccountBalanceWallet
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.Groups
-import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.NotificationsActive
-import androidx.compose.material.icons.rounded.PointOfSale
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -38,13 +30,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.ui.components.FinGlyphKind
+import com.example.ui.components.FinGummyGlyphBadge
 import com.example.ui.components.FinMascotGuideCard
+import com.example.ui.components.FinOutlineVectorGlyph
 import com.example.ui.components.GlassCard
 import com.example.ui.components.HealthScoreGauge
 import com.example.ui.components.InteractiveCashFlowChart
@@ -64,10 +58,12 @@ fun DashboardScreen(
     onTriggerFinNotification: () -> Unit,
     onMarkAlertRead: (String) -> Unit
 ) {
-    val context = LocalContext.current
     val cur = state.profile.currencySymbol
     val kpis = state.kpis
+    val ext = state.extendedProfile
     val isEmpty = state.transactions.isEmpty() && state.products.isEmpty()
+    val goalTarget = ext.monthlyGoal.coerceAtLeast(1.0)
+    val goalProgress = (kpis.monthlyRevenue / goalTarget).toFloat().coerceIn(0f, 1f)
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -84,10 +80,15 @@ fun DashboardScreen(
                     Text(
                         text = state.profile.businessName,
                         style = MaterialTheme.typography.headlineMedium,
+                        fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onBackground
                     )
+                    val subtitle = buildString {
+                        if (ext.ownerName.isNotBlank()) append("CEO: ${ext.ownerName} · ")
+                        append(ext.industry)
+                    }
                     Text(
-                        text = "Executive Command · Offline-Ready",
+                        text = subtitle,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -160,6 +161,43 @@ fun DashboardScreen(
             )
         }
 
+        // Monthly Revenue Goal Tracker
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Monthly Goal Progress",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "$cur${formatNum(kpis.monthlyRevenue)} / $cur${formatNum(goalTarget)} (${(goalProgress * 100).toInt()}%)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { goalProgress },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(RoundedCornerShape(4.dp)),
+                        color = MaterialTheme.colorScheme.secondary,
+                        trackColor = MaterialTheme.colorScheme.surfaceVariant
+                    )
+                }
+            }
+        }
+
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Row(
@@ -189,16 +227,16 @@ fun DashboardScreen(
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
-                    QuickActionPill("POS Checkout", Icons.Rounded.PointOfSale, "quick_pos_btn", onOpenPos)
+                    QuickActionPill("POS Checkout", FinGlyphKind.POS_TERMINAL, "quick_pos_btn", onOpenPos)
                 }
                 item {
-                    QuickActionPill("New Entry", Icons.Rounded.Add, "quick_finance_btn", onOpenFinance)
+                    QuickActionPill("New Entry", FinGlyphKind.WALLET_3D, "quick_finance_btn", onOpenFinance)
                 }
                 item {
-                    QuickActionPill("Inventory", Icons.Rounded.Inventory2, "quick_inventory_btn", onOpenInventory)
+                    QuickActionPill("Inventory", FinGlyphKind.INVENTORY_CUBE, "quick_inventory_btn", onOpenInventory)
                 }
                 item {
-                    QuickActionPill("Fin CEO", Icons.Rounded.AutoAwesome, "quick_fin_btn", onOpenFinAi)
+                    QuickActionPill("Fin CEO", FinGlyphKind.FIN_SPARK, "quick_fin_btn", onOpenFinAi)
                 }
             }
         }
@@ -213,14 +251,16 @@ fun DashboardScreen(
                         title = "Today / Weekly",
                         value = "$cur${formatNum(kpis.todayOrWeekDisplay())}",
                         subtitle = "Week: $cur${formatNum(kpis.weeklyRevenue)}",
-                        icon = Icons.AutoMirrored.Rounded.TrendingUp,
+                        glyph = FinGlyphKind.CHART_LINE,
+                        tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f)
                     )
                     KpiSmallCard(
                         title = "Total Revenue",
                         value = "$cur${formatNum(kpis.annualRevenue)}",
                         subtitle = "Expenses: $cur${formatNum(kpis.totalExpenses)}",
-                        icon = Icons.Rounded.AccountBalanceWallet,
+                        glyph = FinGlyphKind.WALLET_3D,
+                        tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -232,14 +272,16 @@ fun DashboardScreen(
                         title = "Inventory Value",
                         value = "$cur${formatNum(kpis.inventoryValue)}",
                         subtitle = "${state.products.size} SKUs · ${kpis.lowStockCount} low",
-                        icon = Icons.Rounded.Inventory2,
+                        glyph = FinGlyphKind.INVENTORY_CUBE,
+                        tint = MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier.weight(1f)
                     )
                     KpiSmallCard(
                         title = "CRM & Team",
                         value = "${kpis.customerCount} Clients",
                         subtitle = "Staff Perf: ${kpis.avgEmployeePerformance}%",
-                        icon = Icons.Rounded.Groups,
+                        glyph = FinGlyphKind.USERS_OUTLINE,
+                        tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.weight(1f)
                     )
                 }
@@ -293,7 +335,8 @@ fun DashboardScreen(
                 }
             }
         } else {
-            items(state.alerts.take(5), key = { it.id }) { alert ->
+            items(state.alerts.take(5).size, key = { state.alerts[it].id }) { index ->
+                val alert = state.alerts[index]
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { if (!alert.readFlag) onMarkAlertRead(alert.id) }
@@ -360,14 +403,14 @@ private fun MetricLine(label: String, value: String, valueColor: Color) {
 @Composable
 private fun QuickActionPill(
     label: String,
-    icon: ImageVector,
+    glyph: FinGlyphKind,
     tag: String,
     onClick: () -> Unit
 ) {
     Surface(
         onClick = onClick,
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
         tonalElevation = 2.dp,
         modifier = Modifier
             .height(48.dp)
@@ -378,11 +421,11 @@ private fun QuickActionPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(18.dp)
+            FinOutlineVectorGlyph(
+                kind = glyph,
+                color = MaterialTheme.colorScheme.primary,
+                accentColor = MaterialTheme.colorScheme.secondary,
+                size = 18.dp
             )
             Text(
                 text = label,
@@ -398,7 +441,8 @@ private fun KpiSmallCard(
     title: String,
     value: String,
     subtitle: String,
-    icon: ImageVector,
+    glyph: FinGlyphKind,
+    tint: Color,
     modifier: Modifier = Modifier
 ) {
     GlassCard(modifier = modifier) {
@@ -408,13 +452,13 @@ private fun KpiSmallCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(16.dp)
+                FinGummyGlyphBadge(
+                    kind = glyph,
+                    tint = tint,
+                    secondaryTint = MaterialTheme.colorScheme.secondary,
+                    badgeSize = 30.dp
                 )
                 Text(
                     text = title,

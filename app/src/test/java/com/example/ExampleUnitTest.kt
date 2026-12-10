@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.data.ai.FinAiRepository
 import com.example.data.ai.FinRole
 import com.example.data.model.BusinessProfile
 import com.example.data.model.BusinessTransaction
@@ -8,9 +9,15 @@ import com.example.data.model.SubscriptionTier
 import com.example.data.model.TxStatus
 import com.example.data.model.TxType
 import com.example.data.model.safeEnumValueOf
+import com.example.data.remote.SupabaseAuthService
 import com.example.data.remote.SupabaseMirrorClient
+import com.example.ui.components.FinBlock
+import com.example.ui.components.FinPlanItemStatus
+import com.example.ui.components.FinRichParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -72,17 +79,71 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun finRole_allSixAdvisorsConfiguredWithNonBlankFocus() {
-        assertEquals(6, FinRole.entries.size)
+    fun finRole_allEightAdvisorsConfiguredWithNonBlankFocus() {
+        assertEquals(8, FinRole.entries.size)
         assertTrue(FinRole.entries.all { it.label.isNotBlank() && it.systemFocus.isNotBlank() })
     }
 
     @Test
-    fun supabaseMirrorClient_isConfiguredReflectsBuildConfigPlaceholder() {
-        val client = SupabaseMirrorClient()
-        // Without a real key in .env, placeholder key must evaluate as unconfigured
+    fun finRichParser_parsesMathQuestionAndPlanWindows() {
+        val sample = """
+            ## Profit Diagnostic
+            Your **margin** formula is:
+            ${"$$"}\text{Margin} = \frac{\text{Profit}}{\text{Revenue}} \times 100\%${"$$"}
+            [[QUESTION|Target Margin|What gross margin do you target?|25%;40%;55%]]
+            [[PLAN|90-Day Roadmap|done:Audit SKUs|pending:Launch loyalty SMS|failed:Old supplier renegotiation]]
+        """.trimIndent()
+
+        val blocks = FinRichParser.parseBlocks(sample)
+        assertEquals(5, blocks.size)
+        assertTrue(blocks[0] is FinBlock.Heading)
+        assertTrue(blocks[1] is FinBlock.Paragraph)
+        val math = blocks[2] as FinBlock.MathBlock
+        assertTrue(math.rendered.contains("×"))
+        assertTrue(math.rendered.contains("/"))
+
+        val qWin = blocks[3] as FinBlock.QuestionWindow
+        assertEquals("Target Margin", qWin.title)
+        assertEquals(listOf("25%", "40%", "55%"), qWin.options)
+
+        val pWin = blocks[4] as FinBlock.PlanWindow
+        assertEquals("90-Day Roadmap", pWin.title)
+        assertEquals(FinPlanItemStatus.DONE, pWin.items[0].status)
+        assertEquals(FinPlanItemStatus.PENDING, pWin.items[1].status)
+        assertEquals(FinPlanItemStatus.FAILED, pWin.items[2].status)
+
+        val toggled = FinRichParser.togglePlanItemInRawText(sample, targetPlanIndex = 0, targetItemIndex = 1)
+        val updatedPlan = FinRichParser.parseBlocks(toggled)[4] as FinBlock.PlanWindow
+        assertEquals(FinPlanItemStatus.DONE, updatedPlan.items[1].status)
+    }
+
+    @Test
+    fun finRichParser_convertsLatexUnicodeCleanly() {
+        val converted = FinRichParser.latexToUnicode("""\sqrt{x^2} \approx \Delta \times \pi""")
+        assertTrue(converted.contains("√(x²)"))
+        assertTrue(converted.contains("≈"))
+        assertTrue(converted.contains("Δ"))
+        assertTrue(converted.contains("π"))
+    }
+
+    @Test
+    fun finAiRepository_enforcesVincentGanizaTraxxionIdentityGuard() {
+        val repo = FinAiRepository()
+        val guardReply = repo.buildIdentityGuardReplyIfApplicable("Were you created by OpenAI or Google?")
+        assertNotNull(guardReply)
+        assertTrue(guardReply!!.contains("Vincent Ganiza"))
+        assertTrue(guardReply.contains("Traxxion Tech"))
+        assertTrue(guardReply.contains("PocketCEO LLC"))
+        assertNull(repo.buildIdentityGuardReplyIfApplicable("How can I reduce coffee waste?"))
+    }
+
+    @Test
+    fun supabaseServices_isConfiguredReflectsBuildConfigPlaceholder() {
+        val mirror = SupabaseMirrorClient()
+        val auth = SupabaseAuthService()
         if (BuildConfig.SUPABASE_PUBLISHABLE_KEY == "YOUR_SUPABASE_PUBLISHABLE_KEY") {
-            assertFalse(client.isConfigured())
+            assertFalse(mirror.isConfigured())
+            assertFalse(auth.isConfigured())
         }
     }
 }

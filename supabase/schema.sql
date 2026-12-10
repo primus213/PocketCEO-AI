@@ -1,6 +1,19 @@
 -- PocketCEO AI Supabase PostgreSQL Schema & Row-Level Security
 -- Run this in your Supabase SQL Editor (https://supabase.com/dashboard/project/dhoswjxhgudhcvxnthwb/sql)
 
+create table if not exists public.pocketceo_profiles (
+    user_id text primary key,
+    owner_name text not null default '',
+    business_name text not null default 'My Business',
+    industry text not null default 'General Commerce',
+    currency_symbol text not null default '$',
+    tax_rate_percent double precision not null default 15,
+    monthly_goal double precision not null default 10000,
+    subscription_tier text not null default 'FREE',
+    email text,
+    updated_at timestamptz not null default now()
+);
+
 create table if not exists public.pocketceo_events (
     id uuid primary key default gen_random_uuid(),
     user_id text not null,
@@ -37,12 +50,15 @@ create table if not exists public.pocketceo_products (
     updated_at timestamptz not null default now()
 );
 
+alter table public.pocketceo_profiles enable row level security;
 alter table public.pocketceo_events enable row level security;
 alter table public.pocketceo_transactions enable row level security;
 alter table public.pocketceo_products enable row level security;
 
--- Lock down direct public reads; if you authenticate users with Supabase Auth JWTs,
--- replace these policies with: auth.uid()::text = user_id
+create policy "pocketceo_profiles_own" on public.pocketceo_profiles
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
 create policy "pocketceo_events_insert_own" on public.pocketceo_events
     for insert with check (auth.uid()::text = user_id);
 

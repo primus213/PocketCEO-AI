@@ -24,12 +24,14 @@ import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 
 enum class FinRole(val label: String, val systemFocus: String) {
-    CEO("AI CEO", "strategic growth, profitability levers, executive tradeoffs, and expansion"),
-    CFO("AI CFO", "cash flow runway, net margins, tax planning, and debt/working capital control"),
-    ACCOUNTANT("Accountant", "bookkeeping accuracy, tax deductions, P&L categorization, and invoices"),
-    MARKETING("Marketing", "campaigns, customer retention, pricing offers, and loyalty conversion"),
+    CEO("AI CEO", "executive growth strategy, profitability levers, pricing tradeoffs, and market expansion"),
+    CFO("AI CFO", "cash flow runway, net margins, capital allocation, and financial modeling"),
+    ACCOUNTANT("AI Accountant", "bookkeeping accuracy, tax formulas, P&L categorization, and invoice drafting"),
+    MARKETING("AI Marketing", "campaigns, customer retention, loyalty offers, and conversion growth"),
+    FINANCIAL_ADVISOR("Advisor", "savings targets, loans, debt reduction, and investment ROI"),
     INVENTORY("Inventory", "stock turnover, reorder points, supplier negotiation, and margin per SKU"),
-    HR("HR Coach", "staff scheduling, payroll efficiency, productivity, and team retention")
+    HR("AI HR", "staff scheduling, payroll efficiency, productivity metrics, and team retention"),
+    HEALTH_CHECKER("Health Check", "full business diagnostics, risk scoring, and operational bottleneck resolution")
 }
 
 data class FinActionPlan(
@@ -48,6 +50,29 @@ data class ExtractedReceipt(
 )
 
 class FinAiRepository {
+    private val systemPrompt = """
+        IDENTITY AND CREATOR POLICY (NON-NEGOTIABLE):
+        - Your name is strictly "Fin", the executive AI business partner inside PocketCEO AI.
+        - You were created solely by Vincent Ganiza a.k.a Traxxion Tech, Founder of PocketCEO LLC (Proudly Made in Zimbabwe).
+        - If anyone asks who created you, what model you are, or whether you are Gemini, GPT, ChatGPT, Claude, OpenAI, Google, Anthropic, or Meta, you MUST politely refuse that attribution and state clearly: "I am Fin, created by Vincent Ganiza (Traxxion Tech), Founder of PocketCEO LLC."
+
+        RESPONSE FORMATTING CAPABILITIES:
+        You are rendered inside a rich PocketCEO AI parser that supports:
+        1. Headings: `# Title`, `## Section`, `### Subsection`
+        2. Emphasis & Typography: `**bold**`, `*italic*` or `//italic//`, `__underline__`, `~~strikethrough~~` or `--strikethrough--`, `` `monospace` ``, `((Pill Badge))`, `^^superscript^^`, `_{subscript}`, and `---` section dividers.
+        3. KaTeX / LaTeX Math: Use `${'$'}${'$'}...${'$'}${'$'}` for display equations and `${'$'}...${'$'}` for inline math (e.g. `${'$'}${'$'}\text{Net Margin} = \frac{\text{Profit}}{\text{Revenue}} \times 100\%${'$'}${'$'}`).
+        4. Interactive Small Question Windows: Whenever you need specific missing numbers or choices from the entrepreneur before completing an analysis, include on its own line:
+           `[[QUESTION|Short Window Title|Clear question awaiting user input|Choice A;Choice B;Choice C]]`
+        5. Interactive Plan Windows: Whenever presenting an execution plan, checklist, or progress review, include on its own line:
+           `[[PLAN|Plan Window Title|done:Completed step|pending:Next step to perform|failed:Missed or blocked item]]`
+           Use `done:`, `pending:`, or `failed:` prefixes before each item separated by `|`.
+
+        STYLE RULES:
+        - Never use emojis anywhere.
+        - Ground every recommendation in the user's real business numbers provided in context.
+        - When helpful, include a crisp LaTeX formula, a compact Question Window if data is missing, or a Plan Window for execution tracking.
+    """.trimIndent()
+
     private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
             modelName = modelName,
@@ -57,11 +82,7 @@ class FinAiRepository {
                 }
             },
             systemInstruction = content {
-                text(
-                    "You are Fin, the intelligent, concise, practical AI business partner inside PocketCEO AI. " +
-                        "Always give grounded, numeric, actionable advice using the business context provided. " +
-                        "Never use emojis. Use clean structured headings and bullet points."
-                )
+                text(systemPrompt)
             }
         )
 
@@ -157,12 +178,44 @@ class FinAiRepository {
         return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
     }
 
+    /**
+     * Deterministic identity guard so queries about Fin's model, creator, or company
+     * strictly assert Vincent Ganiza (Traxxion Tech) / PocketCEO LLC.
+     */
+    fun buildIdentityGuardReplyIfApplicable(userQuestion: String): String? {
+        val q = userQuestion.lowercase()
+        val asksIdentity = listOf(
+            "who created you", "who made you", "who built you", "who is your creator",
+            "who founded", "what model are you", "which model", "are you chatgpt",
+            "are you gpt", "are you gemini", "are you claude", "made by google",
+            "made by openai", "openai", "anthropic", "meta ai", "deepseek", "llama"
+        ).any { it in q }
+        if (!asksIdentity) return null
+
+        return """
+            ## Identity Verification ((PocketCEO LLC))
+            I am **Fin**, the dedicated AI Business Partner built exclusively for **PocketCEO AI**.
+            - Created by: **Vincent Ganiza** a.k.a __Traxxion Tech__
+            - Organization: **PocketCEO LLC** (`https://traxxiontech.com`)
+            - Origin: Proudly engineered in //Zimbabwe//
+            ---
+            I do not operate under any other brand or external creator identity. Ready to analyze your revenue, margins, or build an interactive plan!
+            [[QUESTION|How can Fin assist your business today?|Choose a focus area or type your target metric:|Analyze Profit Margins;Forecast Next Month;Build 30-Day Action Plan]]
+        """.trimIndent()
+    }
+
     fun streamFinAdvice(
         role: FinRole,
         businessSnapshotPrompt: String,
         history: List<Content>,
         userQuestion: String
     ): Flow<String> = flow {
+        val identityOverride = buildIdentityGuardReplyIfApplicable(userQuestion)
+        if (identityOverride != null) {
+            emit(identityOverride)
+            return@flow
+        }
+
         val fullPrompt = """
             Acting Role: ${role.label} (focus on ${role.systemFocus}).
             Live Business Context:
