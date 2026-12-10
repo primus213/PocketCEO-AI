@@ -25,6 +25,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -60,6 +61,7 @@ import com.example.data.model.SubscriptionTier
 import com.example.data.model.TxType
 import com.example.security.BiometricLockHelper
 import com.example.security.CsvExportHelper
+import com.example.ui.components.DebugErrorLogDialog
 import com.example.ui.components.GlassCard
 import com.example.ui.components.ZimbabweVectorEmblem
 import com.example.ui.theme.ThemePreference
@@ -101,6 +103,7 @@ fun ReportsAndSettingsScreen(
     var monthlyGoal by remember(ext.monthlyGoal) { mutableStateOf(ext.monthlyGoal.toInt().toString()) }
     var selectedTier by remember(state.profile.subscriptionTier) { mutableStateOf(state.profile.tierEnum()) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
+    var showDebugLogsDialog by remember { mutableStateOf(false) }
 
     if (showPrivacyDialog) {
         BackHandler { showPrivacyDialog = false }
@@ -319,6 +322,17 @@ fun ReportsAndSettingsScreen(
                         Spacer(Modifier.width(8.dp))
                         Text("Privacy Policy & Data Controls")
                     }
+
+                    OutlinedButton(
+                        onClick = { showDebugLogsDialog = true },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("debug_logs_button")
+                    ) {
+                        Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("View Error Logs & Debug Symbols")
+                    }
                 }
             }
         }
@@ -520,6 +534,10 @@ fun ReportsAndSettingsScreen(
                 }
             }
         )
+    }
+
+    if (showDebugLogsDialog) {
+        DebugErrorLogDialog(onDismiss = { showDebugLogsDialog = false })
     }
 }
 

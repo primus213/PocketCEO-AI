@@ -78,11 +78,15 @@ import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.remote.SupabaseUserSession
 import com.example.data.repository.BusinessRepository
 import com.example.security.BiometricLockHelper
+import com.example.security.CrashDiagnosticLogger
 import com.example.security.FinNotificationHelper
 import com.example.security.configureAppCheck
+import com.example.security.safeFirebaseAuth
+import com.example.security.safeFirebaseFirestore
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.ProfileSetupScreen
 import com.example.ui.auth.signOut
+import com.example.ui.components.CrashRecoveryScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.FinAiScreen
 import com.example.ui.screens.OperationsScreen
@@ -90,16 +94,14 @@ import com.example.ui.screens.PeopleScreen
 import com.example.ui.screens.ReportsAndSettingsScreen
 import com.example.ui.theme.PocketCeoTheme
 import com.example.ui.viewmodel.PocketCeoViewModel
-import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 
 const val ROUTE_DASHBOARD = "dashboard"
@@ -135,11 +137,13 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        CrashDiagnosticLogger.install(applicationContext)
         // STEP 1: Configure App Check with launch intent before any UI, ViewModels, or Firebase operations
         configureAppCheck(this, intent)
         enableEdgeToEdge()
         lifecycleScope.launch(Dispatchers.IO) {
-            FinNotificationHelper.ensureChannel(applicationContext)
+            runCatching { FinNotificationHelper.ensureChannel(applicationContext) }
+                .onFailure { CrashDiagnosticLogger.recordWarning("Notification", "Channel init failed", it) }
         }
 
         setContent {
@@ -147,12 +151,22 @@ class MainActivity : FragmentActivity() {
             val themePref by prefs.themePreference.collectAsStateWithLifecycle(
                 initialValue = com.example.ui.theme.ThemePreference.SYSTEM
             )
+            val pendingCrash by CrashDiagnosticLogger.pendingPreviousCrash.collectAsStateWithLifecycle()
+
             PocketCeoTheme(themePreference = themePref) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    AppNavigation(activity = this@MainActivity, preferences = prefs)
+                    val crashText = pendingCrash
+                    if (!crashText.isNullOrBlank()) {
+                        CrashRecoveryScreen(
+                            crashReport = crashText,
+                            onContinueToApp = { CrashDiagnosticLogger.dismissPendingCrashBanner() }
+                        )
+                    } else {
+                        AppNavigation(activity = this@MainActivity, preferences = prefs)
+                    }
                 }
             }
         }
@@ -163,9 +177,10 @@ class MainActivity : FragmentActivity() {
 fun AppNavigation(
     activity: FragmentActivity,
     preferences: PreferencesManager,
-    auth: FirebaseAuth = Firebase.auth
+    auth: FirebaseAuth? = remember(activity) { safeFirebaseAuth(activity) }
 ) {
-    val firebaseUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    val authFlow = remember(auth) { auth?.authStateFlow() ?: flowOf(null) }
+    val firebaseUser by authFlow.collectAsStateWithLifecycle(initialValue = auth?.currentUser)
     val supabaseSession by preferences.supabaseSession.collectAsStateWithLifecycle(initialValue = null)
 
     val activeUserId = firebaseUser?.uid ?: supabaseSession?.userId
@@ -209,12 +224,13 @@ fun PocketCeoApp(
                     "APPLICATION_KEY missing from CreationExtras"
                 }
                 val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
+                val db = safeFirebaseFirestore(app, databaseId)
                 val dao = AppDatabase.getInstance(app).pocketDao()
                 val tokenProvider: () -> String? = { supabaseSession?.accessToken }
                 val repo = BusinessRepository(
                     db = db,
                     dao = dao,
+                    auth = safeFirebaseAuth(app),
                     supabaseTokenProvider = tokenProvider
                 )
                 PocketCeoViewModel(

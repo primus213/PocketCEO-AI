@@ -2,7 +2,8 @@ package com.example.data.remote
 
 import android.util.Log
 import com.example.BuildConfig
-import com.google.firebase.auth.FirebaseAuth
+import com.example.security.CrashDiagnosticLogger
+import com.example.security.safeFirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -34,8 +35,7 @@ fun handleFirestoreError(
         ?: causes.firstOrNull { it !is CancellationException }
         ?: exception
 
-    val auth = FirebaseAuth.getInstance()
-    val currentUser = auth.currentUser
+    val currentUser = safeFirebaseAuth()?.currentUser
 
     val providerInfoList = currentUser?.providerData?.map { provider ->
         JSONObject().apply {
@@ -60,7 +60,7 @@ fun handleFirestoreError(
     }
 
     val jsonString = errorInfoJson.toString()
-    Log.e("FirestoreError", "Firestore Error: $jsonString")
+    CrashDiagnosticLogger.recordError("FirestoreError", "Operation ${operationType.value} on $path failed: ${rootError.message}", rootError)
     return jsonString
 }
 

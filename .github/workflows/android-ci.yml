@@ -55,6 +55,7 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
@@ -74,6 +75,9 @@ jobs:
           fi
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
+          fi
+          if [ -n "$SUPABASE_PUBLISHABLE_KEY" ]; then
+            printf '\nSUPABASE_PUBLISHABLE_KEY=%s\n' "$SUPABASE_PUBLISHABLE_KEY" >> .env
           fi
 
       - name: Ensure Gradle wrapper is executable
@@ -123,6 +127,16 @@ jobs:
         with:
           name: pocketceo-ai-release-apk
           path: app/build/outputs/apk/release/*.apk
+          if-no-files-found: ignore
+
+      - name: Upload debug symbols & R8 mapping
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pocketceo-debug-symbols
+          path: |
+            app/build/outputs/mapping/release/mapping.txt
+            app/build/outputs/native-debug-symbols/
           if-no-files-found: ignore
 
       - name: Upload test reports

@@ -33,8 +33,12 @@ private const val RECAPTCHA_SITE_KEY_RES = "recaptcha_site_key"
 
 fun configureAppCheck(context: Context, intent: Intent?) {
     try {
-        if (FirebaseApp.getApps(context).isEmpty()) {
-            FirebaseApp.initializeApp(context)
+        if (!isFirebaseAvailable(context)) {
+            CrashDiagnosticLogger.recordWarning(
+                APP_CHECK_TAG,
+                "Skipping Firebase App Check setup: FirebaseApp not initialized in this build."
+            )
+            return
         }
 
         if (BuildConfig.DEBUG) {
@@ -49,7 +53,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                 prefs.edit()
                     .putString(DEBUG_SECRET_KEY, debugToken)
                     .commit()
-                Log.d(APP_CHECK_TAG, "App Check debug secret configured successfully.")
+                CrashDiagnosticLogger.recordInfo(APP_CHECK_TAG, "App Check debug secret configured.")
             } else {
                 Log.w(APP_CHECK_TAG, "No debug token found in Intent extra.")
             }
@@ -57,7 +61,7 @@ fun configureAppCheck(context: Context, intent: Intent?) {
             FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                 DebugAppCheckProviderFactory.getInstance()
             )
-            Log.d(APP_CHECK_TAG, "DebugAppCheckProviderFactory installed.")
+            CrashDiagnosticLogger.recordInfo(APP_CHECK_TAG, "DebugAppCheckProviderFactory installed.")
         } else {
             val resId = context.resources.getIdentifier(RECAPTCHA_SITE_KEY_RES, "string", context.packageName)
             if (resId != 0) {
@@ -66,16 +70,16 @@ fun configureAppCheck(context: Context, intent: Intent?) {
                     FirebaseAppCheck.getInstance().installAppCheckProviderFactory(
                         RecaptchaAppCheckProviderFactory.getInstance(siteKey)
                     )
-                    Log.d(APP_CHECK_TAG, "RecaptchaAppCheckProviderFactory installed.")
+                    CrashDiagnosticLogger.recordInfo(APP_CHECK_TAG, "RecaptchaAppCheckProviderFactory installed.")
                 } else {
-                    Log.e(APP_CHECK_TAG, "recaptcha_site_key resource string is blank.")
+                    CrashDiagnosticLogger.recordWarning(APP_CHECK_TAG, "recaptcha_site_key resource string is blank.")
                 }
             } else {
-                Log.e(APP_CHECK_TAG, "recaptcha_site_key string resource not found.")
+                CrashDiagnosticLogger.recordWarning(APP_CHECK_TAG, "recaptcha_site_key string resource not found.")
             }
         }
     } catch (e: Exception) {
-        Log.e(APP_CHECK_TAG, "Failed to initialize Firebase App Check", e)
+        CrashDiagnosticLogger.recordError(APP_CHECK_TAG, "Failed to initialize Firebase App Check", e)
     }
 }
 

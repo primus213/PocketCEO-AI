@@ -29,6 +29,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Business
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Lock
@@ -48,6 +49,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -83,6 +85,9 @@ import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
 import com.example.data.remote.SupabaseAuthResult
 import com.example.data.remote.SupabaseAuthService
+import com.example.security.CrashDiagnosticLogger
+import com.example.security.safeFirebaseAuth
+import com.example.ui.components.DebugErrorLogDialog
 import com.example.ui.components.FinGlyphKind
 import com.example.ui.components.FinGummyGlyphBadge
 import com.example.ui.components.ZimbabweVectorEmblem
@@ -90,9 +95,7 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
-import com.google.firebase.Firebase
 import com.google.firebase.auth.GoogleAuthProvider
-import com.google.firebase.auth.auth
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -126,7 +129,12 @@ fun attemptAutoSignIn(
     onUnauthenticated: () -> Unit,
     scope: CoroutineScope
 ) {
-    if (Firebase.auth.currentUser != null) {
+    val auth = safeFirebaseAuth(context)
+    if (auth == null) {
+        onUnauthenticated()
+        return
+    }
+    if (auth.currentUser != null) {
         onAuthSuccess()
         return
     }
@@ -149,12 +157,13 @@ fun attemptAutoSignIn(
             val cred = credentialManager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashDiagnosticLogger.recordInfo("AutoSignIn", "Auto sign-in skipped: ${e.message}")
             onUnauthenticated()
         }
     }
@@ -168,6 +177,13 @@ fun onGoogleSignInClicked(
     scope: CoroutineScope,
     onAuthCancelled: () -> Unit = {}
 ) {
+    val auth = safeFirebaseAuth(context)
+    if (auth == null) {
+        val msg = "Google Sign-In is unavailable because google-services.json was not bundled in this APK build. Use Supabase Email Sign-In below."
+        CrashDiagnosticLogger.recordError("GoogleAuth", msg)
+        onAuthError(msg)
+        return
+    }
     val activity = context.findActivity()
     if (activity == null) {
         onAuthError("Unable to locate foreground screen for Google Sign-In. Please retry or use Email Login.")
@@ -175,13 +191,14 @@ fun onGoogleSignInClicked(
     }
     val clientId = resolveDefaultWebClientId(context)
     if (clientId == null) {
-        onAuthError("Google Sign-In requires google-services.json configuration. Use Supabase Email Login below.")
+        val msg = "Google Sign-In requires google-services.json configuration. Use Supabase Email Login below."
+        CrashDiagnosticLogger.recordError("GoogleAuth", msg)
+        onAuthError(msg)
         return
     }
 
     scope.launch {
         try {
-            // Primary flow: modern Sign-In with Google button option
             val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
             val primaryRequest = GetCredentialRequest.Builder()
                 .addCredentialOption(signInOption)
@@ -191,8 +208,11 @@ fun onGoogleSignInClicked(
             } catch (cancel: GetCredentialCancellationException) {
                 throw cancel
             } catch (primaryErr: GetCredentialException) {
-                Log.w("Auth", "Primary GetSignInWithGoogleOption failed (${primaryErr::class.simpleName}); retrying with GetGoogleIdOption", primaryErr)
-                // Fallback single-option request for emulators / Play Services configurations
+                CrashDiagnosticLogger.recordWarning(
+                    "GoogleAuth",
+                    "Primary GetSignInWithGoogleOption failed (${primaryErr::class.simpleName}); trying GetGoogleIdOption fallback",
+                    primaryErr
+                )
                 val fallbackOption = GetGoogleIdOption.Builder()
                     .setFilterByAuthorizedAccounts(false)
                     .setServerClientId(clientId)
@@ -206,7 +226,8 @@ fun onGoogleSignInClicked(
 
             if (primaryCred is CustomCredential && primaryCred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val token = GoogleIdTokenCredential.createFrom(primaryCred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                CrashDiagnosticLogger.recordInfo("GoogleAuth", "Google Sign-In succeeded.")
                 onAuthSuccess()
             } else {
                 onAuthError("Unexpected credential type received from Google Sign-In.")
@@ -215,12 +236,12 @@ fun onGoogleSignInClicked(
             Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
             onAuthCancelled()
         } catch (e: NoCredentialException) {
-            Log.w("Auth", "No Google credentials on device", e)
+            CrashDiagnosticLogger.recordWarning("GoogleAuth", "No Google credentials found on device", e)
             onAuthError(
                 "No Google account is signed in on this device/emulator. Add a Google account in Android Settings or sign in with Supabase Email below."
             )
         } catch (e: Exception) {
-            Log.e("Auth", "Google Sign-In failed", e)
+            CrashDiagnosticLogger.recordError("GoogleAuth", "Google Sign-In failed: ${e.localizedMessage}", e)
             val raw = e.localizedMessage.orEmpty()
             val friendly = when {
                 "16" in raw || "cannot find a matching credential" in raw.lowercase() ->
@@ -247,7 +268,7 @@ fun signOut(
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.message}")
             } finally {
-                Firebase.auth.signOut()
+                safeFirebaseAuth()?.signOut()
                 preferences?.clearSupabaseSession()
                 onSignOutComplete()
             }
@@ -281,6 +302,7 @@ fun AuthScreen(
 
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var infoMsg by remember { mutableStateOf<String?>(null) }
+    var showDebugLogs by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withFrameNanos { }
@@ -691,6 +713,15 @@ fun AuthScreen(
                 }
             }
 
+            TextButton(
+                onClick = { showDebugLogs = true },
+                modifier = Modifier.testTag("auth_debug_logs_button")
+            ) {
+                Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("View Error Logs & Debug Symbols")
+            }
+
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -704,6 +735,10 @@ fun AuthScreen(
                 )
             }
         }
+    }
+
+    if (showDebugLogs) {
+        DebugErrorLogDialog(onDismiss = { showDebugLogs = false })
     }
 }
 

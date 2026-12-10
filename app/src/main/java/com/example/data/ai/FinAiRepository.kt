@@ -2,6 +2,8 @@ package com.example.data.ai
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.security.CrashDiagnosticLogger
+import com.example.security.isFirebaseAvailable
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
@@ -204,6 +206,16 @@ class FinAiRepository {
         """.trimIndent()
     }
 
+    private fun ensureFirebaseForAi() {
+        if (!isFirebaseAvailable()) {
+            val err = IllegalStateException(
+                "Fin Cloud AI is unavailable because google-services.json was not bundled in this APK."
+            )
+            CrashDiagnosticLogger.recordError("FinAI", err.message ?: "Firebase AI unavailable", err)
+            throw err
+        }
+    }
+
     fun streamFinAdvice(
         role: FinRole,
         businessSnapshotPrompt: String,
@@ -215,6 +227,7 @@ class FinAiRepository {
             emit(identityOverride)
             return@flow
         }
+        ensureFirebaseForAi()
 
         val fullPrompt = """
             Acting Role: ${role.label} (focus on ${role.systemFocus}).
@@ -243,6 +256,7 @@ class FinAiRepository {
     }
 
     suspend fun generateStructuredActionPlan(businessSnapshotPrompt: String): FinActionPlan {
+        ensureFirebaseForAi()
         val prompt = """
             Analyze this live business snapshot and produce a concise executive action plan:
             $businessSnapshotPrompt
@@ -273,6 +287,7 @@ class FinAiRepository {
     }
 
     suspend fun extractReceiptFromBitmap(bitmap: Bitmap): ExtractedReceipt {
+        ensureFirebaseForAi()
         val prompt = content {
             image(bitmap)
             text("Extract the merchant name, total amount paid as a number, expense category, and a short summary from this receipt.")

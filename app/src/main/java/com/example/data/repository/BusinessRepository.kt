@@ -23,9 +23,9 @@ import com.example.data.model.TxType
 import com.example.data.remote.OperationType
 import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.remote.handleFirestoreError
-import com.google.firebase.Firebase
+import com.example.security.safeFirebaseAuth
+import com.example.security.safeFirebaseFirestore
 import com.google.firebase.auth.FirebaseAuth
-import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
@@ -39,26 +39,29 @@ import kotlinx.coroutines.tasks.await
 import java.util.UUID
 
 class BusinessRepository(
-    private val db: FirebaseFirestore,
+    private val db: FirebaseFirestore?,
     private val dao: PocketDao,
     private val supabaseMirror: SupabaseMirrorClient = SupabaseMirrorClient(),
-    private val auth: FirebaseAuth = Firebase.auth,
+    private val auth: FirebaseAuth? = safeFirebaseAuth(),
     private val supabaseTokenProvider: () -> String? = { null }
 ) {
     constructor(context: Context, dao: PocketDao) : this(
-        db = FirebaseFirestore.getInstance(
+        db = safeFirebaseFirestore(
+            context.applicationContext,
             context.applicationContext.getString(R.string.firestore_database_id)
         ),
-        dao = dao
+        dao = dao,
+        auth = safeFirebaseAuth(context.applicationContext)
     )
 
     private fun isFirebaseUserActive(expectedUserId: String): Boolean {
+        if (db == null || auth == null) return false
         val uid = auth.currentUser?.uid
         return uid != null && uid == expectedUserId
     }
 
     private fun requireActiveSession(expectedUserId: String) {
-        val fbUid = auth.currentUser?.uid
+        val fbUid = auth?.currentUser?.uid
         if (fbUid != null) {
             check(fbUid == expectedUserId) { "Signed-in user changed; refusing cross-user access." }
             return
@@ -69,7 +72,8 @@ class BusinessRepository(
         }
     }
 
-    private fun userDoc(uid: String) = db.collection("users").document(uid)
+    private fun userDoc(uid: String) =
+        checkNotNull(db) { "Firestore unavailable" }.collection("users").document(uid)
 
     fun observeProfile(userId: String): Flow<BusinessProfile?> =
         if (!isFirebaseUserActive(userId)) {
