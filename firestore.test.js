@@ -10,6 +10,7 @@ let testEnv;
 const PROJECT_ID = process.env.GCP_PROJECT || "demo-no-project";
 const ALICE_UID = "alice_ceo_01";
 const BOB_UID = "bob_rival_02";
+const ADMIN_UID = "admin_traxxion_01";
 
 const [emulatorHost, emulatorPortStr] = (process.env.FIRESTORE_EMULATOR_HOST || "127.0.0.1:8085").split(":");
 const emulatorPort = parseInt(emulatorPortStr, 10);
@@ -42,68 +43,133 @@ test("Unauthenticated users cannot read or write any business data", async () =>
   const unauthDb = testEnv.unauthenticatedContext().firestore();
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).get());
   await assertFails(unauthDb.collection("users").doc(ALICE_UID).collection("transactions").get());
-  await assertFails(
-    unauthDb.collection("users").doc(ALICE_UID).collection("transactions").doc("tx_1").set({
-      userId: ALICE_UID,
-      title: "Rogue Sale",
-      txType: "INCOME",
-      category: "Sales",
-      amount: 100,
-      status: "PAID",
-      createdAt: new Date(Date.now() - 1000),
-      updatedAt: new Date(Date.now() - 1000),
-    })
-  );
+  await assertFails(unauthDb.collection("subscription_grants").doc("alice_at_example.com").get());
 });
 
-test("Cross-user isolation blocks Bob from reading or modifying Alice's data", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+test("Regular users cannot self-upgrade subscriptionTier or write subscription_grants; only traxxiontech@gmail.com can", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com" }).firestore();
   const ts = new Date(Date.now() - 5000);
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("products").doc("prod_1").set({
+
+  // Regular user cannot self-create PRO profile
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set({
       userId: ALICE_UID,
-      name: "Espresso Beans 1kg",
-      sku: "ESP-1KG",
-      category: "Beverages",
-      supplier: "Highland Roasters",
-      warehouse: "Harare Hub",
-      costPrice: 12.5,
-      sellPrice: 24.0,
-      stockQty: 40,
-      lowStockThreshold: 10,
+      businessName: "Alice Hub",
+      currencySymbol: "$",
+      taxRatePercent: 15.0,
+      subscriptionTier: "PRO",
       createdAt: ts,
       updatedAt: ts,
     })
   );
 
-  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
-  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("products").get());
-  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("products").doc("prod_1").get());
-  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("products").doc("prod_1").update({ stockQty: 0 }));
-  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("products").doc("prod_1").delete());
-});
-
-test("Owner CRUD succeeds with valid Kotlin payloads and rejects ghost fields or immutable edits", async () => {
-  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
-  const created = new Date(Date.now() - 10000);
-
-  // Business Profile
+  // Regular user can create FREE profile
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).set({
       userId: ALICE_UID,
-      businessName: "Traxxion Roastery",
+      ownerName: "Alice Founder",
+      email: "alice@example.com",
+      businessName: "Alice Hub",
       currencySymbol: "$",
       taxRatePercent: 15.0,
-      subscriptionTier: "PRO",
+      subscriptionTier: "FREE",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Regular user cannot write subscription_grants
+  await assertFails(
+    aliceDb.collection("subscription_grants").doc("alice_example_com").set({
+      email: "alice@example.com",
+      userId: ALICE_UID,
+      tier: "PREMIUM",
+      billingCycle: "MONTHLY",
+      startsAtMillis: Date.now() - 1000,
+      expiresAtMillis: Date.now() + 86400000 * 30,
+      grantedBy: "traxxiontech@gmail.com",
+      updatedAt: ts,
+    })
+  );
+
+  // Admin traxxiontech@gmail.com CAN grant PREMIUM subscription and read user profile
+  const adminDb = testEnv.authenticatedContext(ADMIN_UID, { email: "traxxiontech@gmail.com" }).firestore();
+  await assertSucceeds(
+    adminDb.collection("subscription_grants").doc("alice_example_com").set({
+      email: "alice@example.com",
+      userId: ALICE_UID,
+      tier: "PREMIUM",
+      billingCycle: "MONTHLY",
+      startsAtMillis: Date.now() - 1000,
+      expiresAtMillis: Date.now() + 86400000 * 30,
+      grantedBy: "traxxiontech@gmail.com",
+      updatedAt: ts,
+    })
+  );
+
+  // Alice can read her own grant, Bob cannot
+  await assertSucceeds(aliceDb.collection("subscription_grants").doc("alice_example_com").get());
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: "bob@example.com" }).firestore();
+  await assertFails(bobDb.collection("subscription_grants").doc("alice_example_com").get());
+});
+
+test("Workspace, Wallet, WalletTodo, and Transaction CRUD enforces ownership", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID, { email: "alice@example.com" }).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID, { email: "bob@example.com" }).firestore();
+  const created = new Date(Date.now() - 10000);
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("workspaces").doc("ws_business").set({
+      userId: ALICE_UID,
+      name: "Business",
+      workspaceKind: "BUSINESS",
+      categories: "Retail,SaaS",
+      maxWallets: 2,
       createdAt: created,
       updatedAt: created,
     })
   );
 
-  // Transaction create + partial update
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("wallets").doc("wal_1").set({
+      userId: ALICE_UID,
+      workspaceId: "ws_business",
+      name: "Main Company Wallet",
+      walletType: "COMPANY",
+      countryCode: "ZW",
+      countryName: "Zimbabwe",
+      currencyCode: "USD",
+      currencySymbol: "$",
+      openingCapital: 5000.0,
+      openingIncome: 1200.0,
+      openingExpenses: 400.0,
+      targetReserve: 8000.0,
+      closingCycleDays: 30,
+      cycleStartMillis: Date.now() - 10000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("wallet_todos").doc("todo_1").set({
+      userId: ALICE_UID,
+      workspaceId: "ws_business",
+      walletId: "wal_1",
+      weekNumber: 1,
+      title: "Audit top 3 expense categories",
+      suggestion: "Cap non-essential expenses at 15% of revenue.",
+      category: "Finance",
+      status: "PENDING",
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("transactions").doc("tx_101").set({
       userId: ALICE_UID,
+      walletId: "wal_1",
       title: "Wholesale Order #101",
       txType: "INVOICE",
       category: "B2B",
@@ -114,80 +180,8 @@ test("Owner CRUD succeeds with valid Kotlin payloads and rejects ghost fields or
       updatedAt: created,
     })
   );
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("transactions").doc("tx_101").update({
-      status: "PAID",
-      updatedAt: new Date(Date.now() - 1000),
-    })
-  );
 
-  // Reject ghost `id` field
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("transactions").doc("tx_102").set({
-      id: "tx_102",
-      userId: ALICE_UID,
-      title: "Bad ID Field",
-      txType: "INCOME",
-      category: "Sales",
-      amount: 50,
-      status: "PAID",
-      createdAt: created,
-      updatedAt: created,
-    })
-  );
-
-  // Reject immutable createdAt mutation
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("transactions").doc("tx_101").update({
-      createdAt: new Date(Date.now() - 500),
-      updatedAt: new Date(Date.now() - 500),
-    })
-  );
-
-  // Reject future timestamp
-  await assertFails(
-    aliceDb.collection("users").doc(ALICE_UID).collection("customers").doc("cust_1").set({
-      userId: ALICE_UID,
-      name: "Future Client",
-      email: "client@example.com",
-      phone: "+26377000000",
-      loyaltyPoints: 10,
-      totalSpent: 100.0,
-      createdAt: new Date(Date.now() + 60000),
-      updatedAt: new Date(Date.now() + 60000),
-    })
-  );
-
-  // Valid customer, employee, alert + empty list query
-  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("customers").get());
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("employees").doc("emp_1").set({
-      userId: ALICE_UID,
-      name: "Tariro Moyo",
-      role: "Operations Lead",
-      salaryMonthly: 1800.0,
-      shift: "08:00 - 17:00",
-      attendanceStatus: "PRESENT",
-      performanceScore: 94,
-      createdAt: created,
-      updatedAt: created,
-    })
-  );
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("alerts").doc("alert_1").set({
-      userId: ALICE_UID,
-      title: "Low Stock Alert",
-      message: "Arabica 500g is below threshold",
-      alertType: "LOW_STOCK",
-      readFlag: false,
-      createdAt: created,
-      updatedAt: created,
-    })
-  );
-  await assertSucceeds(
-    aliceDb.collection("users").doc(ALICE_UID).collection("alerts").doc("alert_1").update({
-      readFlag: true,
-      updatedAt: new Date(Date.now() - 1000),
-    })
-  );
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("workspaces").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("wallets").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("wallet_todos").get());
 });

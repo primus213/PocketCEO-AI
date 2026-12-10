@@ -1,25 +1,33 @@
 package com.example.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ReceiptLong
+import androidx.compose.material.icons.rounded.AccountBalanceWallet
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.Workspaces
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -35,22 +43,37 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.data.model.LocalizedUiStrings
+import com.example.data.model.TodoStatus
 import com.example.ui.components.FinGlyphKind
 import com.example.ui.components.FinGummyGlyphBadge
 import com.example.ui.components.FinMascotGuideCard
 import com.example.ui.components.FinOutlineVectorGlyph
 import com.example.ui.components.GlassCard
+import com.example.ui.components.GrowthVsFailureBarChartCard
 import com.example.ui.components.HealthScoreGauge
 import com.example.ui.components.InteractiveCashFlowChart
+import com.example.ui.components.WalletPieChartCard
+import com.example.ui.components.WalletPostClosingCard
+import com.example.ui.components.WeeklyWalletTodoCard
 import com.example.ui.viewmodel.PocketCeoViewModel.Companion.formatNum
 import com.example.ui.viewmodel.WorkspaceUiState
 
 @Composable
 fun DashboardScreen(
     state: WorkspaceUiState,
-    onboardingSeen: Boolean,
-    onLoadStarterWorkspace: () -> Unit,
-    onDismissOnboarding: () -> Unit,
+    strings: LocalizedUiStrings,
+    isGeneratingTodos: Boolean,
+    isDiagnosingWallet: Boolean,
+    walletDiagnosisPreview: String?,
+    onSelectWorkspace: (String) -> Unit,
+    onSelectWallet: (String) -> Unit,
+    onOpenCreateWorkspace: () -> Unit,
+    onOpenCreateWallet: () -> Unit,
+    onOpenTutorial: () -> Unit,
+    onGenerateWeeklyTodos: () -> Unit,
+    onUpdateTodoStatus: (String, TodoStatus) -> Unit,
+    onDiagnoseActiveWallet: () -> Unit,
     onOpenFinAi: () -> Unit,
     onOpenFinance: () -> Unit,
     onOpenPos: () -> Unit,
@@ -58,12 +81,14 @@ fun DashboardScreen(
     onTriggerFinNotification: () -> Unit,
     onMarkAlertRead: (String) -> Unit
 ) {
-    val cur = state.profile.currencySymbol
+    val activeWallet = state.activeWallet()
+    val activeWorkspace = state.activeWorkspace()
+    val cur = activeWallet?.currencySymbol ?: state.profile.currencySymbol
     val kpis = state.kpis
     val ext = state.extendedProfile
-    val isEmpty = state.transactions.isEmpty() && state.products.isEmpty()
     val goalTarget = ext.monthlyGoal.coerceAtLeast(1.0)
     val goalProgress = (kpis.monthlyRevenue / goalTarget).toFloat().coerceIn(0f, 1f)
+    val workspaceWallets = state.wallets.filter { activeWorkspace != null && it.workspaceId == activeWorkspace.id }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -84,8 +109,8 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     val subtitle = buildString {
-                        if (ext.ownerName.isNotBlank()) append("CEO: ${ext.ownerName} · ")
-                        append(ext.industry)
+                        if (ext.ownerName.isNotBlank()) append("Founder: ${ext.ownerName} · ")
+                        append("${state.effectiveTier().displayName} Plan")
                     }
                     Text(
                         text = subtitle,
@@ -93,49 +118,138 @@ fun DashboardScreen(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                AssistChip(
-                    onClick = onTriggerFinNotification,
-                    label = { Text("Pulse Alert") },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.NotificationsActive,
-                            contentDescription = "Send Fin Pulse Alert",
-                            modifier = Modifier.size(16.dp)
-                        )
-                    },
-                    modifier = Modifier.testTag("pulse_alert_button")
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AssistChip(
+                        onClick = onOpenTutorial,
+                        label = { Text("Guide") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.HelpOutline, contentDescription = "App Tutorial", modifier = Modifier.size(16.dp))
+                        },
+                        modifier = Modifier.testTag("open_tutorial_chip")
+                    )
+                    AssistChip(
+                        onClick = onTriggerFinNotification,
+                        label = { Text("Pulse") },
+                        leadingIcon = {
+                            Icon(Icons.Rounded.NotificationsActive, contentDescription = "Send Fin Pulse Alert", modifier = Modifier.size(16.dp))
+                        },
+                        modifier = Modifier.testTag("pulse_alert_button")
+                    )
+                }
             }
         }
 
+        // Workspaces & Wallets Switcher / Generator (Strictly Real User Data)
         item {
-            AnimatedVisibility(visible = isEmpty && !onboardingSeen) {
-                GlassCard(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.Workspaces, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = "${strings.workspacesTitle} (${state.workspaces.size}/${if (state.effectiveTier().maxWorkspaces == Int.MAX_VALUE) "∞" else state.effectiveTier().maxWorkspaces})",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenCreateWorkspace,
+                            modifier = Modifier.testTag("dashboard_create_workspace_btn")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(strings.newWorkspaceCta)
+                        }
+                    }
+
+                    if (state.workspaces.isEmpty()) {
                         Text(
-                            text = "Welcome to PocketCEO AI",
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = "Start with an empty ledger for your own business, or load a starter retail workspace to explore Fin's analytics immediately.",
+                            text = "No workspaces created yet. Create a Domestic or Business workspace (each holds 2 wallets with any world currency & real opening balances).",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Button(
-                                onClick = onLoadStarterWorkspace,
-                                modifier = Modifier.testTag("load_starter_button")
-                            ) {
-                                Text("Load Starter Workspace")
+                        Button(
+                            onClick = onOpenCreateWorkspace,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("empty_create_workspace_btn")
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(strings.newWorkspaceCta)
+                        }
+                    } else {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(state.workspaces, key = { it.id }) { ws ->
+                                val count = state.wallets.count { it.workspaceId == ws.id }
+                                FilterChip(
+                                    selected = ws.id == activeWorkspace?.id,
+                                    onClick = { onSelectWorkspace(ws.id) },
+                                    label = { Text("${ws.name} (${ws.kindEnum().label} · $count/${ws.maxWallets})") },
+                                    modifier = Modifier.testTag("workspace_chip_${ws.id}")
+                                )
                             }
-                            OutlinedButton(
-                                onClick = onDismissOnboarding,
-                                modifier = Modifier.testTag("start_blank_button")
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text("Start Blank")
+                                Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(18.dp))
+                                Text(
+                                    text = "${strings.walletsTitle} (${workspaceWallets.size}/${activeWorkspace?.maxWallets ?: 2})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            TextButton(
+                                onClick = onOpenCreateWallet,
+                                modifier = Modifier.testTag("dashboard_create_wallet_btn")
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text(strings.newWalletCta)
+                            }
+                        }
+
+                        if (workspaceWallets.isEmpty()) {
+                            OutlinedButton(
+                                onClick = onOpenCreateWallet,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("empty_create_wallet_btn")
+                            ) {
+                                Icon(Icons.Rounded.AccountBalanceWallet, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Add Wallet to ${activeWorkspace?.name ?: "Workspace"}")
+                            }
+                        } else {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(workspaceWallets, key = { it.id }) { wallet ->
+                                    FilterChip(
+                                        selected = wallet.id == activeWallet?.id,
+                                        onClick = { onSelectWallet(wallet.id) },
+                                        label = {
+                                            Text("${wallet.name} · ${wallet.currencyCode} (${wallet.typeEnum().label})")
+                                        },
+                                        modifier = Modifier.testTag("wallet_chip_${wallet.id}")
+                                    )
+                                }
                             }
                         }
                     }
@@ -143,19 +257,58 @@ fun DashboardScreen(
             }
         }
 
+        // Wallet Closing Analytics, Pie Chart, Growth vs Failure Bars & Weekly AI To-Dos
+        if (activeWallet != null) {
+            item {
+                WalletPostClosingCard(
+                    wallet = activeWallet,
+                    transactions = state.transactions,
+                    title = strings.closingResultsTitle,
+                    isDiagnosing = isDiagnosingWallet,
+                    aiDiagnosisPreview = walletDiagnosisPreview,
+                    onAskFinDiagnose = onDiagnoseActiveWallet
+                )
+            }
+            item {
+                WalletPieChartCard(
+                    wallet = activeWallet,
+                    transactions = state.transactions
+                )
+            }
+            item {
+                GrowthVsFailureBarChartCard(
+                    wallet = activeWallet,
+                    transactions = state.transactions,
+                    todos = state.walletTodos
+                )
+            }
+            item {
+                WeeklyWalletTodoCard(
+                    wallet = activeWallet,
+                    todos = state.walletTodos,
+                    title = strings.weeklyTodoTitle,
+                    isGenerating = isGeneratingTodos,
+                    onGenerateWeeklyTodos = onGenerateWeeklyTodos,
+                    onUpdateTodoStatus = onUpdateTodoStatus
+                )
+            }
+        }
+
         item {
             val tipText = when {
+                activeWallet == null ->
+                    "Create a Workspace and Wallet with your real capital, income, expenses & currency to unlock Fin AI analytics."
                 kpis.lowStockCount > 0 ->
-                    "${kpis.lowStockCount} SKU(s) are running low. Review reorder points or ask Fin to forecast stock."
+                    "${kpis.lowStockCount} SKU(s) are running low. Ask Fin to forecast stock replenishment."
                 kpis.outstandingInvoices > 0.0 ->
-                    "You have $cur${formatNum(kpis.outstandingInvoices)} in pending invoices. Tap Operations to track collections."
+                    "You have $cur${formatNum(kpis.outstandingInvoices)} in pending invoices. Tap Operate to collect."
                 else ->
-                    "Net profit stands at $cur${formatNum(kpis.netProfit)}. Ask Fin how to expand margins this month."
+                    "Net profit in ${activeWallet.name} stands at $cur${formatNum(kpis.netProfit)}. Ask Fin how to grow before day ${activeWallet.closingCycleDays}."
             }
             FinMascotGuideCard(
                 title = "Fin · AI Business Partner",
                 tip = tipText,
-                actionLabel = "Ask Fin",
+                actionLabel = strings.askFinLabel,
                 onAction = onOpenFinAi,
                 modifier = Modifier.testTag("fin_guide_card")
             )
@@ -213,11 +366,11 @@ fun DashboardScreen(
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Text(
-                            text = "Business Health & Cash Flow",
+                            text = "Health & Cash Flow",
                             style = MaterialTheme.typography.titleMedium
                         )
                         MetricLine("Net Profit", "$cur${formatNum(kpis.netProfit)}", MaterialTheme.colorScheme.secondary)
-                        MetricLine("Operating Cash Flow", "$cur${formatNum(kpis.cashFlow)}", MaterialTheme.colorScheme.primary)
+                        MetricLine("Cash Flow (incl. capital)", "$cur${formatNum(kpis.cashFlow)}", MaterialTheme.colorScheme.primary)
                         MetricLine("Outstanding Invoices", "$cur${formatNum(kpis.outstandingInvoices)}", MaterialTheme.colorScheme.tertiary)
                     }
                 }
@@ -302,7 +455,7 @@ fun DashboardScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Alerts & Fin Insights",
+                    text = "Real-Time Alerts & Logs",
                     style = MaterialTheme.typography.titleMedium
                 )
                 Text(
@@ -327,7 +480,7 @@ fun DashboardScreen(
                             tint = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "No active alerts. Fin monitors low stock, unpaid invoices, and cash flow shifts automatically.",
+                            text = "No active alerts. Alerts trigger automatically on wallet creation, low stock, overdue invoices, and weekly to-dos.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -335,8 +488,7 @@ fun DashboardScreen(
                 }
             }
         } else {
-            items(state.alerts.take(5).size, key = { state.alerts[it].id }) { index ->
-                val alert = state.alerts[index]
+            items(state.alerts.take(6), key = { it.id }) { alert ->
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
                     onClick = { if (!alert.readFlag) onMarkAlertRead(alert.id) }

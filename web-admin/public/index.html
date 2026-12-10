@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PocketCEO AI — Subscription Grant &amp; Admin Portal</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="bg-orb orb-1"></div>
+  <div class="bg-orb orb-2"></div>
+  <div class="bg-orb orb-3"></div>
+
+  <main class="shell">
+    <header class="glass header">
+      <div class="brand">
+        <div class="logo-badge">PC</div>
+        <div>
+          <h1>PocketCEO AI Portal</h1>
+          <p class="subtitle">Subscription Grants &amp; Plan Lifecycle • PocketCEO LLC</p>
+        </div>
+      </div>
+      <div class="session-pill" id="sessionPill">Not signed in</div>
+    </header>
+
+    <section id="authSection" class="glass card auth-card">
+      <div class="tabs">
+        <button id="tabSignIn" class="tab active" type="button">Sign In</button>
+        <button id="tabSignUp" class="tab" type="button">Create Account</button>
+      </div>
+      <p class="helper-note">
+        Admin grants are strictly authorized exclusively for <strong>traxxiontech@gmail.com</strong>. Standard members can sign in or register to inspect their active plan and expiry status.
+      </p>
+      <form id="authForm" class="form-grid">
+        <div id="fullNameWrap" class="field hidden">
+          <label for="authFullName">Full Name</label>
+          <input id="authFullName" type="text" placeholder="Vincent Ganiza" autocomplete="name" />
+        </div>
+        <div class="field">
+          <label for="authEmail">Email Address</label>
+          <input id="authEmail" type="email" placeholder="traxxiontech@gmail.com" required autocomplete="email" />
+        </div>
+        <div class="field">
+          <label for="authPassword">Password (min 6 chars)</label>
+          <input id="authPassword" type="password" placeholder="Enter password" required minlength="6" autocomplete="current-password" />
+        </div>
+        <div class="actions-row">
+          <button id="authSubmitBtn" type="submit" class="btn btn-primary">Sign In</button>
+        </div>
+        <p id="authFeedback" class="feedback"></p>
+      </form>
+    </section>
+
+    <section id="portalSection" class="hidden">
+      <div class="toolbar glass card">
+        <div>
+          <span id="roleBadge" class="badge">MEMBER</span>
+          <strong id="activeUserEmail" style="margin-left:8px;"></strong>
+        </div>
+        <div class="toolbar-actions">
+          <button id="refreshBtn" type="button" class="btn btn-ghost">Refresh</button>
+          <button id="signOutBtn" type="button" class="btn btn-danger-outline">Sign Out</button>
+        </div>
+      </div>
+
+      <section class="glass card">
+        <h2>My Current Plan</h2>
+        <div id="myPlanSummary" class="plan-summary">Loading...</div>
+      </section>
+
+      <section id="adminStudio" class="hidden">
+        <div class="grid-two">
+          <section class="glass card">
+            <h2>Grant or Upgrade Subscription</h2>
+            <p class="helper-note">
+              Monthly grants stay active for <strong>30 days</strong>; Yearly grants run for <strong>365 days</strong>. Once expired, accounts automatically depreciate back to <strong>FREE</strong>.
+            </p>
+            <form id="grantForm" class="form-grid">
+              <div class="field">
+                <label for="grantEmail">Target User Email</label>
+                <input id="grantEmail" type="email" placeholder="client@business.com" required />
+              </div>
+              <div class="field">
+                <label for="grantUserId">Firebase / Supabase User ID (optional)</label>
+                <input id="grantUserId" type="text" placeholder="uid (auto-matched if registered)" />
+              </div>
+              <div class="field">
+                <label for="grantFullName">Account / Owner Name (optional)</label>
+                <input id="grantFullName" type="text" placeholder="Owner or Business Name" />
+              </div>
+              <div class="grid-two-tight">
+                <div class="field">
+                  <label for="grantTier">Subscription Tier</label>
+                  <select id="grantTier">
+                    <option value="STANDARD">Standard — $5/mo ($58/yr Save 2%)</option>
+                    <option value="PRO">Pro — $15/mo ($180/yr)</option>
+                    <option value="PREMIUM">Premium — $25/mo ($300/yr)</option>
+                    <option value="ENTERPRISE">Enterprise — Custom (Unlimited)</option>
+                    <option value="FREE">Free — $0 (Base)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="grantCycle">Billing Duration</label>
+                  <select id="grantCycle">
+                    <option value="MONTHLY">1 Month (30 days)</option>
+                    <option value="YEARLY">1 Year (365 days)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field">
+                <label for="grantNotes">Invoice / Custom Pricing Note</label>
+                <input id="grantNotes" type="text" placeholder="Paid via EcoCash / Stripe / Enterprise contract" />
+              </div>
+              <div class="actions-row">
+                <button type="submit" class="btn btn-emerald">Grant Subscription</button>
+                <button id="sweepExpiredBtn" type="button" class="btn btn-ghost">Run Expiry Depreciation Sweep</button>
+              </div>
+              <p id="grantFeedback" class="feedback"></p>
+            </form>
+          </section>
+
+          <section class="glass card">
+            <h2>PocketCEO AI Plan Catalog</h2>
+            <div id="planCatalogGrid" class="catalog-list"></div>
+          </section>
+        </div>
+
+        <section class="glass card">
+          <div class="table-header">
+            <h2>Granted &amp; Registered Accounts</h2>
+            <input id="searchAccounts" type="search" placeholder="Search email, name, or tier..." />
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Tier</th>
+                  <th>Cycle</th>
+                  <th>Status</th>
+                  <th>Expires / Remaining</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="accountsTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

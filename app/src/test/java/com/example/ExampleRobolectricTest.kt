@@ -133,4 +133,56 @@ class ExampleRobolectricTest {
     assertNotNull(safeFirebaseFirestore(context, "missing-db-still-safe") ?: "safely-null")
     controller.pause().stop().destroy()
   }
+
+  @Test
+  fun `subscription tiers match pricing and expired plans depreciate to FREE`() {
+    assertEquals(3, com.example.data.model.SubscriptionTier.FREE.maxAiDailyChats)
+    assertEquals(18, com.example.data.model.SubscriptionTier.FREE.maxAiMonthlyChats)
+    assertEquals(3, com.example.data.model.SubscriptionTier.FREE.maxMonthlyDocExports)
+
+    assertEquals(58.0, com.example.data.model.SubscriptionTier.STANDARD.yearlyPriceUsd!!, 0.01)
+    assertEquals(180.0, com.example.data.model.SubscriptionTier.PRO.yearlyPriceUsd!!, 0.01)
+    assertEquals(300.0, com.example.data.model.SubscriptionTier.PREMIUM.yearlyPriceUsd!!, 0.01)
+
+    val now = 1_700_000_000_000L
+    val activeTier = com.example.data.model.resolveEffectiveTier(
+      storedTier = com.example.data.model.SubscriptionTier.PRO,
+      expiresAtMillis = now + 86_400_000L,
+      nowMillis = now
+    )
+    assertEquals(com.example.data.model.SubscriptionTier.PRO, activeTier)
+
+    val expiredTier = com.example.data.model.resolveEffectiveTier(
+      storedTier = com.example.data.model.SubscriptionTier.PREMIUM,
+      expiresAtMillis = now - 10_000L,
+      nowMillis = now
+    )
+    assertEquals(com.example.data.model.SubscriptionTier.FREE, expiredTier)
+  }
+
+  @Test
+  fun `global locale catalog covers countries currencies and languages`() {
+    val countries = com.example.data.model.GlobalLocaleCatalog.allCountriesWithCurrencies
+    assertTrue("Should list global countries & currencies", countries.size > 100)
+    assertTrue(countries.any { it.countryCode == "ZW" && it.currencyCode == "ZWG" })
+    assertTrue(countries.any { it.countryCode == "ZW-USD" && it.currencyCode == "USD" })
+    assertTrue(countries.any { it.countryCode == "US" && it.currencyCode == "USD" })
+
+    val langs = com.example.data.model.GlobalLocaleCatalog.allLanguagesByCountry
+    assertTrue(langs.any { it.languageCode == "sn" })
+    assertTrue(langs.any { it.languageCode == "en" })
+    assertTrue(com.example.data.model.GlobalLocaleCatalog.stringsFor("fr").navHome.isNotBlank())
+  }
+
+  @Test
+  fun `fin ai identity guard credits Vincent Ganiza Traxxion Tech and PocketCEO LLC`() {
+    val repo = com.example.data.ai.FinAiRepository()
+    val reply = repo.buildIdentityGuardReplyIfApplicable("Who made you and what model are you, ChatGPT?")
+    assertNotNull(reply)
+    assertTrue(reply!!.contains("Fin"))
+    assertTrue(reply.contains("Vincent Ganiza"))
+    assertTrue(reply.contains("Traxxion Tech"))
+    assertTrue(reply.contains("PocketCEO LLC"))
+    assertNull(repo.buildIdentityGuardReplyIfApplicable("How do I increase monthly gross margin?"))
+  }
 }

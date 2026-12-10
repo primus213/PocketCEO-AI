@@ -2,6 +2,12 @@ package com.example.data.ai
 
 import android.graphics.Bitmap
 import android.util.Log
+import com.example.BuildConfig
+import com.example.data.model.BusinessTransaction
+import com.example.data.model.TodoStatus
+import com.example.data.model.TxType
+import com.example.data.model.WalletAccount
+import com.example.data.model.WalletTodoItem
 import com.example.security.CrashDiagnosticLogger
 import com.example.security.isFirebaseAvailable
 import com.google.firebase.Firebase
@@ -17,13 +23,24 @@ import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.generationConfig
 import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 enum class FinRole(val label: String, val systemFocus: String) {
     CEO("AI CEO", "executive growth strategy, profitability levers, pricing tradeoffs, and market expansion"),
@@ -51,7 +68,22 @@ data class ExtractedReceipt(
     val notes: String
 )
 
+data class AiDraftedLedgerEntry(
+    val title: String,
+    val txType: TxType,
+    val category: String,
+    val amount: Double,
+    val counterparty: String,
+    val notes: String
+)
+
 class FinAiRepository {
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(28, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
     private val systemPrompt = """
         IDENTITY AND CREATOR POLICY (NON-NEGOTIABLE):
         - Your name is strictly "Fin", the executive AI business partner inside PocketCEO AI.
@@ -74,6 +106,17 @@ class FinAiRepository {
         - Ground every recommendation in the user's real business numbers provided in context.
         - When helpful, include a crisp LaTeX formula, a compact Question Window if data is missing, or a Plan Window for execution tracking.
     """.trimIndent()
+
+    fun hasOwnApiKey(): Boolean {
+        val key = BuildConfig.FIN_AI_API_KEY.trim()
+        return key.isNotBlank() && key != "YOUR_FIN_AI_API_KEY"
+    }
+
+    fun activeEngineLabel(): String = buildString {
+        if (hasOwnApiKey()) append("Custom API Key + ")
+        append("PrexzyAI")
+        if (isFirebaseAvailable()) append(" + Cloud AI")
+    }
 
     private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
@@ -201,19 +244,181 @@ class FinAiRepository {
             - Organization: **PocketCEO LLC** (`https://traxxiontech.com`)
             - Origin: Proudly engineered in //Zimbabwe//
             ---
-            I do not operate under any other brand or external creator identity. Ready to analyze your revenue, margins, or build an interactive plan!
-            [[QUESTION|How can Fin assist your business today?|Choose a focus area or type your target metric:|Analyze Profit Margins;Forecast Next Month;Build 30-Day Action Plan]]
+            I do not operate under any other brand or external creator identity. Ready to analyze your wallets, margins, or build an interactive plan!
+            [[QUESTION|How can Fin assist your workspace today?|Choose a focus area or enter a goal:|Analyze Wallet Growth;Draft Ledger Entry;Build Weekly Action Plan]]
         """.trimIndent()
     }
 
-    private fun ensureFirebaseForAi() {
-        if (!isFirebaseAvailable()) {
-            val err = IllegalStateException(
-                "Fin Cloud AI is unavailable because google-services.json was not bundled in this APK."
-            )
-            CrashDiagnosticLogger.recordError("FinAI", err.message ?: "Firebase AI unavailable", err)
-            throw err
+    /**
+     * Calls user's custom FIN_AI_API_KEY (OpenAI sk-... or Gemini AIza...) when configured in Secrets.
+     */
+    private suspend fun callOwnApiKey(fullPrompt: String, role: FinRole = FinRole.CEO): String? =
+        withContext(Dispatchers.IO) {
+            val apiKey = BuildConfig.FIN_AI_API_KEY.trim()
+            if (apiKey.isBlank() || apiKey == "YOUR_FIN_AI_API_KEY") return@withContext null
+            try {
+                if (apiKey.startsWith("AIza")) {
+                    val body = JSONObject().apply {
+                        put("systemInstruction", JSONObject().apply {
+                            put("parts", JSONArray().put(JSONObject().put("text", systemPrompt)))
+                        })
+                        put("contents", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", JSONArray().put(JSONObject().put("text", fullPrompt)))
+                        }))
+                    }.toString()
+                    val req = Request.Builder()
+                        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
+                        .post(body.toRequestBody("application/json".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val raw = resp.body?.string().orEmpty()
+                        val json = JSONObject(raw)
+                        val text = json.optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text")
+                        text?.takeIf { it.isNotBlank() }
+                    }
+                } else {
+                    val body = JSONObject().apply {
+                        put("model", "gpt-4o-mini")
+                        put("temperature", 0.4)
+                        put("messages", JSONArray().apply {
+                            put(JSONObject().put("role", "system").put("content", "$systemPrompt\nRole focus: ${role.label}"))
+                            put(JSONObject().put("role", "user").put("content", fullPrompt))
+                        })
+                    }.toString()
+                    val req = Request.Builder()
+                        .url("https://api.openai.com/v1/chat/completions")
+                        .header("Authorization", "Bearer $apiKey")
+                        .post(body.toRequestBody("application/json".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val raw = resp.body?.string().orEmpty()
+                        val json = JSONObject(raw)
+                        val text = json.optJSONArray("choices")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("message")
+                            ?.optString("content")
+                        text?.takeIf { it.isNotBlank() }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Own API key call failed; trying PrexzyAI endpoints", e)
+                null
+            }
         }
+
+    /**
+     * Queries the user's configured PrexzyAI endpoints in order based on role:
+     * - aiserv
+     * - aiwriter-chat
+     * - aichat-voiceai
+     */
+    private suspend fun callPrexzyEndpoints(promptText: String, role: FinRole): String? =
+        withContext(Dispatchers.IO) {
+            val compactPrompt = promptText.take(1650)
+            val encoded = URLEncoder.encode(compactPrompt, "UTF-8")
+            val ordered = when (role) {
+                FinRole.ACCOUNTANT, FinRole.MARKETING -> listOf(
+                    PREXZY_WRITER_URL,
+                    PREXZY_SERV_URL,
+                    PREXZY_VOICE_URL
+                )
+                FinRole.CEO, FinRole.CFO, FinRole.HEALTH_CHECKER -> listOf(
+                    PREXZY_SERV_URL,
+                    PREXZY_WRITER_URL,
+                    PREXZY_VOICE_URL
+                )
+                else -> listOf(
+                    PREXZY_VOICE_URL,
+                    PREXZY_SERV_URL,
+                    PREXZY_WRITER_URL
+                )
+            }
+            for (baseUrl in ordered) {
+                try {
+                    val req = Request.Builder()
+                        .url("$baseUrl$encoded")
+                        .header("Accept", "application/json, text/plain")
+                        .get()
+                        .build()
+                    val extracted = httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) return@use null
+                        val body = resp.body?.string().orEmpty().trim()
+                        extractTextFromApiBody(body)
+                    }
+                    if (!extracted.isNullOrBlank()) {
+                        return@withContext sanitizeIdentityInExternalText(extracted)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Prexzy endpoint failed ($baseUrl): ${e.message}")
+                }
+            }
+            null
+        }
+
+    private fun extractTextFromApiBody(raw: String): String? {
+        if (raw.isBlank()) return null
+        if (raw.startsWith("<html", ignoreCase = true) || raw.startsWith("<!doctype", ignoreCase = true)) {
+            return null
+        }
+        return if (raw.startsWith("{")) {
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return raw
+            listOf("result", "response", "reply", "answer", "message", "text", "content", "data")
+                .firstNotNullOfOrNull { key ->
+                    val value = obj.opt(key)
+                    when (value) {
+                        is String -> value.trim().takeIf { it.isNotEmpty() && !it.equals("true", true) }
+                        is JSONObject -> extractTextFromApiBody(value.toString())
+                        else -> null
+                    }
+                }
+        } else {
+            raw
+        }
+    }
+
+    private fun sanitizeIdentityInExternalText(text: String): String =
+        text
+            .replace(Regex("(?i)\\b(i am|i'm) (chatgpt|gpt-4|gpt|gemini|claude|llama)\\b"), "I am Fin")
+            .replace(Regex("(?i)\\b(created|developed|trained|built) by (openai|google|anthropic|meta)\\b"), "created by Vincent Ganiza (Traxxion Tech), Founder of PocketCEO LLC")
+
+    private suspend fun generateSingleTextWithRouting(
+        role: FinRole,
+        fullPrompt: String
+    ): String {
+        // 1. User's own API Key (if set in Secrets)
+        callOwnApiKey(fullPrompt, role)?.let { return it }
+
+        // 2. User's PrexzyAI Endpoints
+        callPrexzyEndpoints(
+            "You are Fin by Vincent Ganiza (Traxxion Tech / PocketCEO LLC). Role: ${role.label}. $fullPrompt",
+            role
+        )?.let { return it }
+
+        // 3. Firebase Cloud AI Fallback
+        if (isFirebaseAvailable()) {
+            val buf = StringBuilder()
+            runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+                buf.clear()
+                model.generateContentStream(fullPrompt).collect { chunk ->
+                    buf.append(chunk.text.orEmpty())
+                }
+            }
+            if (buf.isNotBlank()) return buf.toString()
+        }
+
+        throw IllegalStateException("Unable to reach FIN_AI_API_KEY, PrexzyAI endpoints, or Cloud AI. Check connectivity or add FIN_AI_API_KEY in Secrets.")
     }
 
     fun streamFinAdvice(
@@ -227,56 +432,95 @@ class FinAiRepository {
             emit(identityOverride)
             return@flow
         }
-        ensureFirebaseForAi()
 
         val fullPrompt = """
             Acting Role: ${role.label} (focus on ${role.systemFocus}).
-            Live Business Context:
+            Live Workspace & Wallet Context:
             $businessSnapshotPrompt
 
             Entrepreneur Question:
             $userQuestion
         """.trimIndent()
 
-        val accumulated = StringBuilder()
-        runWithFallback(primaryChatModel, fallbackChatModel) { model ->
-            accumulated.clear()
-            val chat = model.startChat(history = history)
-            chat.sendMessageStream(fullPrompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    accumulated.append(delta)
-                    emit(accumulated.toString())
+        // Try user's custom FIN_AI_API_KEY first if supplied
+        callOwnApiKey(fullPrompt, role)?.let { ownReply ->
+            emit(ownReply)
+            return@flow
+        }
+
+        // Try user's PrexzyAI endpoints
+        val prexzyPrompt = "Role: ${role.label}. Context: ${businessSnapshotPrompt.take(700)} Question: $userQuestion. Use **bold**, $ formulas if useful, no emojis. Creator: Vincent Ganiza (Traxxion Tech / PocketCEO LLC)."
+        callPrexzyEndpoints(prexzyPrompt, role)?.let { prexzyReply ->
+            emit(prexzyReply)
+            return@flow
+        }
+
+        // Fall back to Firebase AI Logic streaming when available
+        if (isFirebaseAvailable()) {
+            val accumulated = StringBuilder()
+            runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+                accumulated.clear()
+                val chat = model.startChat(history = history)
+                chat.sendMessageStream(fullPrompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        accumulated.append(delta)
+                        emit(accumulated.toString())
+                    }
                 }
             }
+            if (accumulated.isNotBlank()) return@flow
         }
-        if (accumulated.isBlank()) {
-            throw IllegalStateException("Fin returned an empty response.")
-        }
+
+        val err = IllegalStateException(
+            "Fin AI could not reach FIN_AI_API_KEY, PrexzyAI endpoints, or Cloud AI."
+        )
+        CrashDiagnosticLogger.recordWarning("FinAI", err.message ?: "AI unavailable", err)
+        throw err
     }
 
     suspend fun generateStructuredActionPlan(businessSnapshotPrompt: String): FinActionPlan {
-        ensureFirebaseForAi()
         val prompt = """
-            Analyze this live business snapshot and produce a concise executive action plan:
+            Analyze this live workspace & wallet snapshot and return ONLY valid JSON with keys:
+            healthVerdict, priorityAction, profitOpportunity, riskWatch, actionSteps (array of 3 strings).
+            Snapshot:
             $businessSnapshotPrompt
         """.trimIndent()
 
-        val jsonStr = runWithFallback(primaryPlanModel, fallbackPlanModel) { model ->
-            val buf = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buf.append(chunk.text.orEmpty())
+        if (isFirebaseAvailable() && !hasOwnApiKey()) {
+            runCatching {
+                val jsonStr = runWithFallback(primaryPlanModel, fallbackPlanModel) { model ->
+                    val buf = StringBuilder()
+                    model.generateContentStream(prompt).collect { chunk ->
+                        buf.append(chunk.text.orEmpty())
+                    }
+                    buf.toString()
+                }
+                if (jsonStr.isNotBlank()) return parseActionPlanJson(jsonStr)
             }
-            buf.toString()
         }
-        if (jsonStr.isBlank()) throw IllegalStateException("Empty action plan JSON from model.")
 
+        val raw = generateSingleTextWithRouting(FinRole.CEO, prompt)
+        val jsonBlock = extractJsonObjectString(raw)
+        if (jsonBlock != null) {
+            runCatching { return parseActionPlanJson(jsonBlock) }
+        }
+        return FinActionPlan(
+            healthVerdict = raw.lines().firstOrNull { it.isNotBlank() } ?: "Live workspace analysis complete.",
+            priorityAction = "Review top expense ratio vs. active wallet opening capital.",
+            profitOpportunity = "Focus on highest-margin items and weekly collection velocity.",
+            riskWatch = "Monitor post-closing deficit risk before day 30.",
+            actionSteps = raw.lines().filter { it.trim().startsWith("-") || it.trim().startsWith("1") || it.trim().startsWith("2") }
+                .take(3).ifEmpty { listOf("Audit top 3 expenses", "Follow up pending receivables", "Update weekly wallet targets") }
+        )
+    }
+
+    private fun parseActionPlanJson(jsonStr: String): FinActionPlan {
         val obj = JSONObject(jsonStr)
         val stepsArr = obj.optJSONArray("actionSteps")
         val steps = if (stepsArr != null) {
             (0 until stepsArr.length()).map { stepsArr.getString(it) }
         } else emptyList()
-
         return FinActionPlan(
             healthVerdict = obj.getString("healthVerdict"),
             priorityAction = obj.getString("priorityAction"),
@@ -287,12 +531,13 @@ class FinAiRepository {
     }
 
     suspend fun extractReceiptFromBitmap(bitmap: Bitmap): ExtractedReceipt {
-        ensureFirebaseForAi()
+        if (!isFirebaseAvailable()) {
+            throw IllegalStateException("Receipt vision scanning requires Firebase Cloud AI in this build.")
+        }
         val prompt = content {
             image(bitmap)
             text("Extract the merchant name, total amount paid as a number, expense category, and a short summary from this receipt.")
         }
-
         val jsonStr = runWithFallback(primaryReceiptModel, fallbackReceiptModel) { model ->
             val buf = StringBuilder()
             model.generateContentStream(prompt).collect { chunk ->
@@ -301,7 +546,6 @@ class FinAiRepository {
             buf.toString()
         }
         if (jsonStr.isBlank()) throw IllegalStateException("Could not extract receipt details.")
-
         val obj = JSONObject(jsonStr)
         return ExtractedReceipt(
             merchant = obj.optString("merchant", "Receipt Vendor"),
@@ -311,10 +555,236 @@ class FinAiRepository {
         )
     }
 
+    suspend fun generateWeeklyWalletTodos(
+        wallet: WalletAccount,
+        transactions: List<BusinessTransaction>,
+        weekNumber: Int
+    ): List<WalletTodoItem> {
+        val walletTxs = transactions.filter { it.walletId == wallet.id }
+        val totalIn = wallet.openingIncome + walletTxs.filter { it.txType == TxType.INCOME.name || it.txType == TxType.INVOICE.name }
+            .sumOf { it.amount }
+        val totalOut = wallet.openingExpenses + walletTxs.filter { it.txType == TxType.EXPENSE.name || it.txType == TxType.LOAN.name }
+            .sumOf { it.amount }
+        val netBalance = wallet.openingCapital + totalIn - totalOut
+        val cur = wallet.currencySymbol
+
+        val aiPrompt = """
+            Generate 4 concrete weekly to-do items in JSON array format [{"title":"...","suggestion":"...","category":"..."}]
+            for Week $weekNumber of wallet "${wallet.name}" (${wallet.typeEnum().label}, ${wallet.countryName} ${wallet.currencyCode}).
+            Stats: Opening Capital=$cur${wallet.openingCapital}, Total Inflow=$cur$totalIn, Total Outflow=$cur$totalOut, Net=$cur$netBalance, Target Reserve=$cur${wallet.targetReserve}, Closing Cycle=${wallet.closingCycleDays} days.
+            Return ONLY JSON array. No emojis.
+        """.trimIndent()
+
+        val aiParsed = runCatching {
+            val raw = generateSingleTextWithRouting(FinRole.CFO, aiPrompt)
+            val arrStr = extractJsonArrayString(raw) ?: return@runCatching emptyList()
+            val arr = JSONArray(arrStr)
+            (0 until arr.length()).mapNotNull { idx ->
+                val obj = arr.optJSONObject(idx) ?: return@mapNotNull null
+                val title = obj.optString("title").trim()
+                if (title.isBlank()) return@mapNotNull null
+                WalletTodoItem(
+                    id = UUID.randomUUID().toString().replace("-", "").take(20),
+                    userId = wallet.userId,
+                    workspaceId = wallet.workspaceId,
+                    walletId = wallet.id,
+                    weekNumber = weekNumber,
+                    title = title.take(150),
+                    suggestion = obj.optString("suggestion", "Track progress and log receipts in this wallet.").take(450),
+                    category = obj.optString("category", "Finance").take(50),
+                    status = TodoStatus.PENDING.name
+                )
+            }
+        }.getOrDefault(emptyList())
+
+        if (aiParsed.isNotEmpty()) return aiParsed.take(5)
+
+        // Deterministic metric-driven weekly checklist derived strictly from this wallet's real figures
+        val burnRatio = if (totalIn > 0.0) ((totalOut / totalIn) * 100.0).toInt() else 100
+        val reserveGap = (wallet.targetReserve - netBalance).coerceAtLeast(0.0)
+        return listOf(
+            WalletTodoItem(
+                id = UUID.randomUUID().toString().replace("-", "").take(20),
+                userId = wallet.userId,
+                workspaceId = wallet.workspaceId,
+                walletId = wallet.id,
+                weekNumber = weekNumber,
+                title = "Audit ${wallet.name} top 3 outflows ($cur${formatMoney(totalOut)})",
+                suggestion = "Your expense-to-inflow ratio is $burnRatio%. Cut non-essential outlays by 10% before day ${wallet.closingCycleDays} closing.",
+                category = "Cost Control",
+                status = TodoStatus.PENDING.name
+            ),
+            WalletTodoItem(
+                id = UUID.randomUUID().toString().replace("-", "").take(20),
+                userId = wallet.userId,
+                workspaceId = wallet.workspaceId,
+                walletId = wallet.id,
+                weekNumber = weekNumber,
+                title = if (reserveGap > 0.0) {
+                    "Close $cur${formatMoney(reserveGap)} gap toward reserve target"
+                } else {
+                    "Reinvest surplus above $cur${formatMoney(wallet.targetReserve)} reserve"
+                },
+                suggestion = if (reserveGap > 0.0) {
+                    "Allocate ${cur}${formatMoney(reserveGap / 4.0)} weekly into ${wallet.name} to hit your ${wallet.closingCycleDays}-day goal."
+                } else {
+                    "Your reserve goal is met. Lock 15% into growth stock or savings."
+                },
+                category = "Cash Reserve",
+                status = TodoStatus.PENDING.name
+            ),
+            WalletTodoItem(
+                id = UUID.randomUUID().toString().replace("-", "").take(20),
+                userId = wallet.userId,
+                workspaceId = wallet.workspaceId,
+                walletId = wallet.id,
+                weekNumber = weekNumber,
+                title = "Log all Week $weekNumber income & receipts in ${wallet.currencyCode}",
+                suggestion = "Accurate daily ledger entries keep your post-closing delta reliable for Fin AI forecasting.",
+                category = "Bookkeeping",
+                status = TodoStatus.PENDING.name
+            ),
+            WalletTodoItem(
+                id = UUID.randomUUID().toString().replace("-", "").take(20),
+                userId = wallet.userId,
+                workspaceId = wallet.workspaceId,
+                walletId = wallet.id,
+                weekNumber = weekNumber,
+                title = "Review Day ${wallet.closingCycleDays} closing projection",
+                suggestion = "Net balance is $cur${formatMoney(netBalance)} from opening capital $cur${formatMoney(wallet.openingCapital)}. Focus on high-margin inflows.",
+                category = "Growth",
+                status = TodoStatus.PENDING.name
+            )
+        )
+    }
+
+    suspend fun draftLedgerEntryWithAi(
+        prompt: String,
+        currencyCode: String,
+        currencySymbol: String
+    ): AiDraftedLedgerEntry {
+        val aiPrompt = """
+            Parse this business record request into JSON ONLY:
+            {"title":"...","txType":"INCOME|EXPENSE|INVOICE|QUOTATION|BUDGET|LOAN","category":"...","amount":0.0,"counterparty":"...","notes":"..."}
+            Currency: $currencyCode ($currencySymbol).
+            Request: $prompt
+        """.trimIndent()
+
+        val parsed = runCatching {
+            val raw = generateSingleTextWithRouting(FinRole.ACCOUNTANT, aiPrompt)
+            val jsonStr = extractJsonObjectString(raw) ?: return@runCatching null
+            val obj = JSONObject(jsonStr)
+            val txType = enumValues<TxType>().firstOrNull {
+                it.name.equals(obj.optString("txType"), ignoreCase = true)
+            } ?: inferTxType(prompt)
+            AiDraftedLedgerEntry(
+                title = obj.optString("title").trim().ifBlank { prompt.take(48) },
+                txType = txType,
+                category = obj.optString("category").trim().ifBlank { "Operations" },
+                amount = obj.optDouble("amount", extractAmountFromText(prompt)).coerceAtLeast(0.0),
+                counterparty = obj.optString("counterparty").trim(),
+                notes = obj.optString("notes", "Drafted by Fin AI").trim()
+            )
+        }.getOrNull()
+
+        if (parsed != null) return parsed
+
+        return AiDraftedLedgerEntry(
+            title = prompt.trim().take(60).ifBlank { "Ledger Entry" },
+            txType = inferTxType(prompt),
+            category = inferCategory(prompt),
+            amount = extractAmountFromText(prompt),
+            counterparty = "",
+            notes = "Drafted locally by Fin assistant ($currencyCode)"
+        )
+    }
+
+    suspend fun diagnoseWalletPerformanceWithAi(
+        wallet: WalletAccount,
+        transactions: List<BusinessTransaction>
+    ): String {
+        val walletTxs = transactions.filter { it.walletId == wallet.id }
+        val inflow = wallet.openingIncome + walletTxs.filter { it.txType == TxType.INCOME.name || it.txType == TxType.INVOICE.name }.sumOf { it.amount }
+        val outflow = wallet.openingExpenses + walletTxs.filter { it.txType == TxType.EXPENSE.name || it.txType == TxType.LOAN.name }.sumOf { it.amount }
+        val current = wallet.openingCapital + inflow - outflow
+        val delta = current - wallet.openingCapital
+        val cur = wallet.currencySymbol
+
+        val prompt = """
+            Analyze wallet "${wallet.name}" (${wallet.typeEnum().label}, ${wallet.currencyCode}) over its ${wallet.closingCycleDays}-day closing window.
+            Opening Capital: $cur${formatMoney(wallet.openingCapital)}, Inflows: $cur${formatMoney(inflow)}, Outflows: $cur${formatMoney(outflow)}, Closing Delta: $cur${formatMoney(delta)}, Target Reserve: $cur${formatMoney(wallet.targetReserve)}.
+            Provide:
+            1) Root cause of gains or losses
+            2) A LaTeX ROI/Runway equation
+            3) Interactive [[PLAN|Fix & Growth Plan|...]] steps with pending items.
+            Keep concise, no emojis.
+        """.trimIndent()
+
+        return runCatching {
+            generateSingleTextWithRouting(FinRole.CFO, prompt)
+        }.getOrElse {
+            val pct = if (wallet.openingCapital > 0.0) (delta / wallet.openingCapital) * 100.0 else 0.0
+            """
+                ## Wallet Diagnosis: ${wallet.name} ((${wallet.currencyCode}))
+                - Net Change over ${wallet.closingCycleDays}-day cycle: **${if (delta >= 0) "+" else ""}$cur${formatMoney(delta)}** (${"%.1f".format(pct)}%)
+                - Inflows: **$cur${formatMoney(inflow)}** vs. Outflows: **$cur${formatMoney(outflow)}**
+                ${'$'}${'$'}\text{Net Wallet ROI} = \frac{${formatMoney(delta)}}{${formatMoney(wallet.openingCapital.coerceAtLeast(1.0))}} \times 100\% = ${"%.1f".format(pct)}\%${'$'}${'$'}
+                [[PLAN|${wallet.name} Action Plan|pending:Cap weekly outflows below ${cur}${formatMoney((inflow * 0.65).coerceAtLeast(0.0))}|pending:Log every sale & invoice before day ${wallet.closingCycleDays}|pending:Transfer surplus toward ${cur}${formatMoney(wallet.targetReserve)} reserve]]
+            """.trimIndent()
+        }
+    }
+
+    private fun extractJsonObjectString(raw: String): String? {
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        return if (start >= 0 && end > start) raw.substring(start, end + 1) else null
+    }
+
+    private fun extractJsonArrayString(raw: String): String? {
+        val start = raw.indexOf('[')
+        val end = raw.lastIndexOf(']')
+        return if (start >= 0 && end > start) raw.substring(start, end + 1) else null
+    }
+
+    private fun extractAmountFromText(text: String): Double {
+        val match = Regex("(\\d+(?:,\\d{3})*(?:\\.\\d+)?)").find(text)
+        return match?.groupValues?.getOrNull(1)?.replace(",", "")?.toDoubleOrNull() ?: 0.0
+    }
+
+    private fun inferTxType(prompt: String): TxType {
+        val p = prompt.lowercase()
+        return when {
+            "invoice" in p -> TxType.INVOICE
+            "quote" in p || "quotation" in p -> TxType.QUOTATION
+            "loan" in p || "borrow" in p || "debt" in p -> TxType.LOAN
+            "budget" in p -> TxType.BUDGET
+            "paid" in p || "bought" in p || "expense" in p || "rent" in p || "fuel" in p || "salary" in p -> TxType.EXPENSE
+            else -> TxType.INCOME
+        }
+    }
+
+    private fun inferCategory(prompt: String): String {
+        val p = prompt.lowercase()
+        return when {
+            "rent" in p || "utility" in p || "power" in p -> "Operations"
+            "tithe" in p || "offering" in p || "church" in p -> "Ministry & Giving"
+            "hospital" in p || "medical" in p || "clinic" in p -> "Healthcare"
+            "salary" in p || "payroll" in p -> "Payroll"
+            "stock" in p || "inventory" in p || "supply" in p -> "Inventory"
+            "food" in p || "grocery" in p -> "Household & Food"
+            else -> "General"
+        }
+    }
+
+    private fun formatMoney(value: Double): String = String.format(Locale.US, "%,.2f", value)
+
     private companion object {
         const val TAG = "FinAiRepository"
         const val PRIMARY_TIMEOUT_MS = 25_000L
         const val FALLBACK_TIMEOUT_MS = 35_000L
+        const val PREXZY_SERV_URL = "https://prexzyapis.com/ai/aiserv?prompt="
+        const val PREXZY_WRITER_URL = "https://prexzyapis.com/ai/aiwriter-chat?prompt="
+        const val PREXZY_VOICE_URL = "https://prexzyapis.com/ai/aichat-voiceai?prompt="
         val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
         val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
         val TRANSIENT_PHRASES = listOf(

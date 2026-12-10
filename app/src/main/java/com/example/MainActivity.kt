@@ -74,6 +74,7 @@ import com.example.data.ai.FinAiRepository
 import com.example.data.local.AppDatabase
 import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
+import com.example.data.model.GlobalLocaleCatalog
 import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.remote.SupabaseUserSession
 import com.example.data.repository.BusinessRepository
@@ -86,7 +87,13 @@ import com.example.security.safeFirebaseFirestore
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.ProfileSetupScreen
 import com.example.ui.auth.signOut
+import com.example.ui.components.AppTutorialDialog
 import com.example.ui.components.CrashRecoveryScreen
+import com.example.ui.components.CreateWalletDialog
+import com.example.ui.components.CreateWorkspaceDialog
+import com.example.ui.components.FirstLaunchLanguageScreen
+import com.example.ui.components.LanguageCountryPickerDialog
+import com.example.ui.components.StrictTermsGateScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.FinAiScreen
 import com.example.ui.screens.OperationsScreen
@@ -102,6 +109,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 const val ROUTE_DASHBOARD = "dashboard"
@@ -117,14 +125,6 @@ private data class NavItem(
     val unselectedIcon: ImageVector
 )
 
-private val NAV_ITEMS = listOf(
-    NavItem(ROUTE_DASHBOARD, "Home", Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
-    NavItem(ROUTE_FIN_AI, "Fin AI", Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
-    NavItem(ROUTE_OPERATIONS, "Operate", Icons.Filled.Storefront, Icons.Outlined.Storefront),
-    NavItem(ROUTE_PEOPLE, "People", Icons.Filled.Groups, Icons.Outlined.Groups),
-    NavItem(ROUTE_REPORTS_SETTINGS, "Hub", Icons.Filled.Analytics, Icons.Outlined.Analytics)
-)
-
 internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
     val listener = FirebaseAuth.AuthStateListener { auth ->
         trySend(auth.currentUser)
@@ -138,7 +138,6 @@ class MainActivity : FragmentActivity() {
         super.onCreate(savedInstanceState)
 
         CrashDiagnosticLogger.install(applicationContext)
-        // STEP 1: Configure App Check with launch intent before any UI, ViewModels, or Firebase operations
         configureAppCheck(this, intent)
         enableEdgeToEdge()
         lifecycleScope.launch(Dispatchers.IO) {
@@ -148,10 +147,20 @@ class MainActivity : FragmentActivity() {
 
         setContent {
             val prefs = remember { PreferencesManager(applicationContext) }
+            val scope = rememberCoroutineScope()
             val themePref by prefs.themePreference.collectAsStateWithLifecycle(
                 initialValue = com.example.ui.theme.ThemePreference.SYSTEM
             )
             val pendingCrash by CrashDiagnosticLogger.pendingPreviousCrash.collectAsStateWithLifecycle()
+            val firstLaunchLangDone by remember(prefs) {
+                prefs.firstLaunchLanguageDone.map<Boolean, Boolean?> { it }
+            }.collectAsStateWithLifecycle(initialValue = null)
+            val strictTermsAccepted by remember(prefs) {
+                prefs.strictTermsAccepted.map<Boolean, Boolean?> { it }
+            }.collectAsStateWithLifecycle(initialValue = null)
+            val currentLang by prefs.selectedLanguageCode.collectAsStateWithLifecycle(initialValue = "en")
+            val currentCountry by prefs.selectedCountryCode.collectAsStateWithLifecycle(initialValue = "ZW")
+            var reopenLanguageScreen by remember { mutableStateOf(false) }
 
             PocketCeoTheme(themePreference = themePref) {
                 Surface(
@@ -159,13 +168,42 @@ class MainActivity : FragmentActivity() {
                     color = MaterialTheme.colorScheme.background
                 ) {
                     val crashText = pendingCrash
-                    if (!crashText.isNullOrBlank()) {
-                        CrashRecoveryScreen(
-                            crashReport = crashText,
-                            onContinueToApp = { CrashDiagnosticLogger.dismissPendingCrashBanner() }
-                        )
-                    } else {
-                        AppNavigation(activity = this@MainActivity, preferences = prefs)
+                    when {
+                        // Crash-only trigger: only shown when the previous session crashed
+                        !crashText.isNullOrBlank() -> {
+                            CrashRecoveryScreen(
+                                crashReport = crashText,
+                                onContinueToApp = { CrashDiagnosticLogger.dismissPendingCrashBanner() }
+                            )
+                        }
+                        firstLaunchLangDone == null || strictTermsAccepted == null -> {
+                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                CircularProgressIndicator()
+                            }
+                        }
+                        firstLaunchLangDone == false || reopenLanguageScreen -> {
+                            FirstLaunchLanguageScreen(
+                                currentLanguageCode = currentLang,
+                                currentCountryCode = currentCountry,
+                                onConfirmLanguage = { lang, country ->
+                                    scope.launch {
+                                        prefs.setLanguageAndCountry(lang, country, markFirstLaunchDone = true)
+                                        reopenLanguageScreen = false
+                                    }
+                                }
+                            )
+                        }
+                        strictTermsAccepted == false -> {
+                            StrictTermsGateScreen(
+                                onAcceptTerms = {
+                                    scope.launch { prefs.setStrictTermsAccepted(true) }
+                                },
+                                onChangeLanguage = { reopenLanguageScreen = true }
+                            )
+                        }
+                        else -> {
+                            AppNavigation(activity = this@MainActivity, preferences = prefs)
+                        }
                     }
                 }
             }
@@ -239,6 +277,7 @@ fun PocketCeoApp(
                     preferences = PreferencesManager(app),
                     supabaseMirror = SupabaseMirrorClient(),
                     currentUserId = currentUserId,
+                    currentUserEmail = currentUserEmail,
                     supabaseBearerTokenProvider = tokenProvider
                 )
             }
@@ -252,7 +291,9 @@ fun PocketCeoApp(
     val themePreference by viewModel.themePreference.collectAsStateWithLifecycle()
     val biometricEnabled by viewModel.biometricLockEnabled.collectAsStateWithLifecycle()
     val notificationsEnabled by viewModel.notificationsEnabled.collectAsStateWithLifecycle()
-    val onboardingSeen by viewModel.onboardingSeen.collectAsStateWithLifecycle()
+    val selectedLanguageCode by viewModel.selectedLanguageCode.collectAsStateWithLifecycle()
+    val selectedCountryCode by viewModel.selectedCountryCode.collectAsStateWithLifecycle()
+    val tutorialSeen by viewModel.tutorialSeen.collectAsStateWithLifecycle()
     val finFontStyle by viewModel.finFontStyle.collectAsStateWithLifecycle()
     val selectedFinRole by viewModel.selectedFinRole.collectAsStateWithLifecycle()
     val chatMessages by viewModel.chatMessages.collectAsStateWithLifecycle()
@@ -261,9 +302,32 @@ fun PocketCeoApp(
     val aiChatError by viewModel.aiChatError.collectAsStateWithLifecycle()
     val aiPlanState by viewModel.aiPlanState.collectAsStateWithLifecycle()
     val receiptScanState by viewModel.receiptScanState.collectAsStateWithLifecycle()
+    val isGeneratingTodos by viewModel.isGeneratingTodos.collectAsStateWithLifecycle()
+    val isDiagnosingWallet by viewModel.isDiagnosingWallet.collectAsStateWithLifecycle()
+    val walletDiagnosisPreview by viewModel.walletDiagnosisPreview.collectAsStateWithLifecycle()
+    val isDraftingLedger by viewModel.isDraftingLedger.collectAsStateWithLifecycle()
 
     var biometricUnlocked by remember(currentUserId) { mutableStateOf(false) }
     var biometricError by remember { mutableStateOf<String?>(null) }
+
+    var showTutorialDialog by remember { mutableStateOf(false) }
+    var showCreateWorkspaceDialog by remember { mutableStateOf(false) }
+    var showCreateWalletDialog by remember { mutableStateOf(false) }
+    var showLanguagePickerDialog by remember { mutableStateOf(false) }
+
+    val localizedStrings = remember(selectedLanguageCode) {
+        GlobalLocaleCatalog.stringsFor(selectedLanguageCode)
+    }
+
+    val navItems = remember(localizedStrings) {
+        listOf(
+            NavItem(ROUTE_DASHBOARD, localizedStrings.navHome, Icons.Filled.Dashboard, Icons.Outlined.Dashboard),
+            NavItem(ROUTE_FIN_AI, localizedStrings.navFinAi, Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
+            NavItem(ROUTE_OPERATIONS, localizedStrings.navOperate, Icons.Filled.Storefront, Icons.Outlined.Storefront),
+            NavItem(ROUTE_PEOPLE, localizedStrings.navPeople, Icons.Filled.Groups, Icons.Outlined.Groups),
+            NavItem(ROUTE_REPORTS_SETTINGS, localizedStrings.navHub, Icons.Filled.Analytics, Icons.Outlined.Analytics)
+        )
+    }
 
     LaunchedEffect(biometricEnabled) {
         if (biometricEnabled && !biometricUnlocked && BiometricLockHelper.canAuthenticate(context)) {
@@ -324,7 +388,6 @@ fun PocketCeoApp(
         return
     }
 
-    // Gate new accounts behind Profile Setup Screen until completed
     when (isProfileSetupDone) {
         null -> {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -338,11 +401,16 @@ fun PocketCeoApp(
                     ownerName = extendedProfile.ownerName.ifBlank { currentUserDisplayName },
                     businessName = extendedProfile.businessName,
                     industry = extendedProfile.industry,
+                    customCategories = extendedProfile.customCategories,
                     currencySymbol = extendedProfile.currencySymbol,
                     taxRatePercent = extendedProfile.taxRatePercent,
                     monthlyGoal = extendedProfile.monthlyGoal,
                     subscriptionTier = extendedProfile.subscriptionTier,
-                    email = extendedProfile.email.ifBlank { currentUserEmail }
+                    billingCycle = extendedProfile.billingCycle,
+                    subscriptionExpiresAtMillis = extendedProfile.subscriptionExpiresAtMillis,
+                    grantedByAdminEmail = extendedProfile.grantedByAdminEmail,
+                    email = extendedProfile.email.ifBlank { currentUserEmail },
+                    photoUrl = extendedProfile.photoUrl
                 )
             }
             ProfileSetupScreen(
@@ -390,7 +458,7 @@ fun PocketCeoApp(
             bottomBar = {
                 if (!isWideScreen) {
                     NavigationBar {
-                        NAV_ITEMS.forEach { item ->
+                        navItems.forEach { item ->
                             val selected = currentRoute == item.route
                             NavigationBarItem(
                                 selected = selected,
@@ -417,7 +485,7 @@ fun PocketCeoApp(
                 if (isWideScreen) {
                     NavigationRail {
                         Spacer(Modifier.height(12.dp))
-                        NAV_ITEMS.forEach { item ->
+                        navItems.forEach { item ->
                             val selected = currentRoute == item.route
                             NavigationRailItem(
                                 selected = selected,
@@ -451,9 +519,20 @@ fun PocketCeoApp(
                         composable(ROUTE_DASHBOARD) {
                             DashboardScreen(
                                 state = workspaceState,
-                                onboardingSeen = onboardingSeen,
-                                onLoadStarterWorkspace = viewModel::loadStarterWorkspace,
-                                onDismissOnboarding = viewModel::dismissOnboarding,
+                                strings = localizedStrings,
+                                isGeneratingTodos = isGeneratingTodos,
+                                isDiagnosingWallet = isDiagnosingWallet,
+                                walletDiagnosisPreview = walletDiagnosisPreview,
+                                onSelectWorkspace = viewModel::selectWorkspace,
+                                onSelectWallet = viewModel::selectWallet,
+                                onOpenCreateWorkspace = { showCreateWorkspaceDialog = true },
+                                onOpenCreateWallet = { showCreateWalletDialog = true },
+                                onOpenTutorial = { showTutorialDialog = true },
+                                onGenerateWeeklyTodos = { viewModel.generateWeeklyTodosForActiveWallet(context) },
+                                onUpdateTodoStatus = { todoId, status ->
+                                    viewModel.updateTodoStatus(todoId, status, context)
+                                },
+                                onDiagnoseActiveWallet = { viewModel.diagnoseActiveWalletWithAi(context) },
                                 onOpenFinAi = { navigateTop(ROUTE_FIN_AI) },
                                 onOpenFinance = {
                                     opsInitialTab = 0
@@ -478,6 +557,9 @@ fun PocketCeoApp(
                             FinAiScreen(
                                 selectedRole = selectedFinRole,
                                 fontStyle = finFontStyle,
+                                effectiveTier = workspaceState.effectiveTier(),
+                                usageQuota = workspaceState.usageQuota,
+                                aiEngineLabel = viewModel.activeAiEngineLabel(),
                                 messages = chatMessages,
                                 streamingReply = streamingReply,
                                 isStreaming = isAiStreaming,
@@ -497,6 +579,9 @@ fun PocketCeoApp(
                                 state = workspaceState,
                                 initialTab = opsInitialTab,
                                 receiptScanState = receiptScanState,
+                                isDraftingLedger = isDraftingLedger,
+                                onDraftLedgerWithAi = viewModel::draftLedgerEntryWithAi,
+                                onCheckExportQuota = { fmt -> viewModel.canExportAndConsume(fmt, context) },
                                 onScanReceipt = viewModel::scanReceiptImage,
                                 onResetReceiptScan = viewModel::resetReceiptScan,
                                 onRecordTransaction = { title, type, cat, amt, status, party, notes ->
@@ -531,12 +616,17 @@ fun PocketCeoApp(
                                 themePreference = themePreference,
                                 biometricEnabled = biometricEnabled,
                                 notificationsEnabled = notificationsEnabled,
+                                selectedLanguageCode = selectedLanguageCode,
+                                selectedCountryCode = selectedCountryCode,
                                 onSelectTheme = viewModel::setThemePreference,
                                 onToggleBiometric = { enable ->
                                     if (enable) biometricUnlocked = true
                                     viewModel.setBiometricLock(enable)
                                 },
                                 onToggleNotifications = viewModel::setNotificationsEnabled,
+                                onOpenLanguagePicker = { showLanguagePickerDialog = true },
+                                onOpenTutorial = { showTutorialDialog = true },
+                                onCheckExportQuota = { fmt -> viewModel.canExportAndConsume(fmt, context) },
                                 onUpdateProfile = viewModel::updateProfile,
                                 onSyncNow = viewModel::syncNow,
                                 onSignOut = {
@@ -548,5 +638,48 @@ fun PocketCeoApp(
                 }
             }
         }
+    }
+
+    if (!tutorialSeen || showTutorialDialog) {
+        AppTutorialDialog(
+            onDismiss = {
+                showTutorialDialog = false
+                viewModel.markTutorialSeen(true)
+            }
+        )
+    }
+
+    if (showCreateWorkspaceDialog) {
+        CreateWorkspaceDialog(
+            existingCount = workspaceState.workspaces.size,
+            maxWorkspaces = workspaceState.effectiveTier().maxWorkspaces,
+            defaultCategories = workspaceState.extendedProfile.customCategories,
+            onDismiss = { showCreateWorkspaceDialog = false },
+            onCreate = { name, kind, cats ->
+                viewModel.createWorkspace(name, kind, cats, context)
+            }
+        )
+    }
+
+    if (showCreateWalletDialog) {
+        CreateWalletDialog(
+            workspaces = workspaceState.workspaces,
+            wallets = workspaceState.wallets,
+            initialWorkspaceId = workspaceState.activeWorkspaceId,
+            defaultCountryCode = selectedCountryCode,
+            onDismiss = { showCreateWalletDialog = false },
+            onCreateWallet = { wallet ->
+                viewModel.createWallet(wallet, context)
+            }
+        )
+    }
+
+    if (showLanguagePickerDialog) {
+        LanguageCountryPickerDialog(
+            currentLanguageCode = selectedLanguageCode,
+            currentCountryCode = selectedCountryCode,
+            onSelect = viewModel::setLanguageAndCountry,
+            onDismiss = { showLanguagePickerDialog = false }
+        )
     }
 }

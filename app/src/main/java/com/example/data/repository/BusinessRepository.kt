@@ -8,18 +8,29 @@ import com.example.data.local.CachedCustomerEntity
 import com.example.data.local.CachedEmployeeEntity
 import com.example.data.local.CachedProductEntity
 import com.example.data.local.CachedTransactionEntity
+import com.example.data.local.CachedWalletEntity
+import com.example.data.local.CachedWalletTodoEntity
+import com.example.data.local.CachedWorkspaceEntity
 import com.example.data.local.PocketDao
-import com.example.data.model.AlertType
 import com.example.data.model.AttendanceStatus
+import com.example.data.model.BillingCycle
 import com.example.data.model.BusinessAlert
 import com.example.data.model.BusinessProfile
 import com.example.data.model.BusinessTransaction
 import com.example.data.model.CustomerRecord
 import com.example.data.model.EmployeeRecord
 import com.example.data.model.InventoryProduct
+import com.example.data.model.SUPER_ADMIN_EMAIL
+import com.example.data.model.SubscriptionGrant
 import com.example.data.model.SubscriptionTier
+import com.example.data.model.TodoStatus
 import com.example.data.model.TxStatus
 import com.example.data.model.TxType
+import com.example.data.model.WalletAccount
+import com.example.data.model.WalletTodoItem
+import com.example.data.model.WorkspaceRecord
+import com.example.data.model.resolveEffectiveTier
+import com.example.data.model.safeEnumValueOf
 import com.example.data.remote.OperationType
 import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.remote.handleFirestoreError
@@ -87,6 +98,432 @@ class BusinessRepository(
                 }
         }
 
+    // --- Workspaces ---
+    fun observeWorkspaces(userId: String): Flow<List<WorkspaceRecord>> =
+        if (!isFirebaseUserActive(userId)) {
+            observeOfflineWorkspaces(userId)
+        } else {
+            userDoc(userId).collection("workspaces")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(WorkspaceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.createdAt?.toDate()?.time ?: it.createdAtMillis }
+                }
+                .onEach { remote ->
+                    dao.clearSyncedWorkspaces(userId)
+                    dao.upsertWorkspaces(
+                        remote.map { ws ->
+                            CachedWorkspaceEntity(
+                                id = ws.id,
+                                userId = userId,
+                                name = ws.name,
+                                workspaceKind = ws.workspaceKind,
+                                categories = ws.categories,
+                                maxWallets = ws.maxWallets,
+                                createdAtMillis = ws.createdAt?.toDate()?.time ?: ws.createdAtMillis,
+                                syncPending = false
+                            )
+                        }
+                    )
+                }
+        }
+
+    fun observeOfflineWorkspaces(userId: String): Flow<List<WorkspaceRecord>> =
+        dao.observeWorkspaces(userId).map { list ->
+            list.map {
+                WorkspaceRecord(
+                    id = it.id,
+                    userId = it.userId,
+                    name = it.name,
+                    workspaceKind = it.workspaceKind,
+                    categories = it.categories,
+                    maxWallets = it.maxWallets,
+                    createdAtMillis = it.createdAtMillis
+                )
+            }
+        }
+
+    suspend fun createWorkspace(userId: String, workspace: WorkspaceRecord): Result<WorkspaceRecord> {
+        val docId = workspace.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(20) }
+        val clean = workspace.copy(
+            id = docId,
+            userId = userId,
+            name = workspace.name.trim().take(80).ifBlank { "Workspace" },
+            maxWallets = workspace.maxWallets.coerceIn(1, 2)
+        )
+        dao.upsertWorkspace(
+            CachedWorkspaceEntity(
+                id = docId,
+                userId = userId,
+                name = clean.name,
+                workspaceKind = clean.workspaceKind,
+                categories = clean.categories,
+                maxWallets = clean.maxWallets,
+                createdAtMillis = clean.createdAtMillis,
+                syncPending = true
+            )
+        )
+        return try {
+            requireActiveSession(userId)
+            if (isFirebaseUserActive(userId)) {
+                userDoc(userId).collection("workspaces").document(docId).set(clean.toCreateMap()).await()
+            }
+            supabaseMirror.upsertWorkspace(clean, supabaseTokenProvider())
+            dao.upsertWorkspace(
+                CachedWorkspaceEntity(
+                    id = docId,
+                    userId = userId,
+                    name = clean.name,
+                    workspaceKind = clean.workspaceKind,
+                    categories = clean.categories,
+                    maxWallets = clean.maxWallets,
+                    createdAtMillis = clean.createdAtMillis,
+                    syncPending = false
+                )
+            )
+            Result.success(clean)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/$userId/workspaces/$docId")
+            Result.success(clean)
+        }
+    }
+
+    // --- Wallets ---
+    fun observeWallets(userId: String): Flow<List<WalletAccount>> =
+        if (!isFirebaseUserActive(userId)) {
+            observeOfflineWallets(userId)
+        } else {
+            userDoc(userId).collection("wallets")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(WalletAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.cycleStartMillis }
+                }
+                .onEach { remote ->
+                    dao.clearSyncedWallets(userId)
+                    dao.upsertWallets(
+                        remote.map { w ->
+                            CachedWalletEntity(
+                                id = w.id,
+                                userId = userId,
+                                workspaceId = w.workspaceId,
+                                name = w.name,
+                                walletType = w.walletType,
+                                countryCode = w.countryCode,
+                                countryName = w.countryName,
+                                currencyCode = w.currencyCode,
+                                currencySymbol = w.currencySymbol,
+                                openingCapital = w.openingCapital,
+                                openingIncome = w.openingIncome,
+                                openingExpenses = w.openingExpenses,
+                                targetReserve = w.targetReserve,
+                                closingCycleDays = w.closingCycleDays,
+                                cycleStartMillis = w.cycleStartMillis,
+                                syncPending = false
+                            )
+                        }
+                    )
+                }
+        }
+
+    fun observeOfflineWallets(userId: String): Flow<List<WalletAccount>> =
+        dao.observeWallets(userId).map { list ->
+            list.map {
+                WalletAccount(
+                    id = it.id,
+                    userId = it.userId,
+                    workspaceId = it.workspaceId,
+                    name = it.name,
+                    walletType = it.walletType,
+                    countryCode = it.countryCode,
+                    countryName = it.countryName,
+                    currencyCode = it.currencyCode,
+                    currencySymbol = it.currencySymbol,
+                    openingCapital = it.openingCapital,
+                    openingIncome = it.openingIncome,
+                    openingExpenses = it.openingExpenses,
+                    targetReserve = it.targetReserve,
+                    closingCycleDays = it.closingCycleDays,
+                    cycleStartMillis = it.cycleStartMillis
+                )
+            }
+        }
+
+    suspend fun createWallet(userId: String, wallet: WalletAccount): Result<WalletAccount> {
+        val docId = wallet.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(20) }
+        val clean = wallet.copy(
+            id = docId,
+            userId = userId,
+            name = wallet.name.trim().take(80).ifBlank { "Main Wallet" },
+            closingCycleDays = wallet.closingCycleDays.coerceIn(1, 90)
+        )
+        dao.upsertWallet(
+            CachedWalletEntity(
+                id = docId,
+                userId = userId,
+                workspaceId = clean.workspaceId,
+                name = clean.name,
+                walletType = clean.walletType,
+                countryCode = clean.countryCode,
+                countryName = clean.countryName,
+                currencyCode = clean.currencyCode,
+                currencySymbol = clean.currencySymbol,
+                openingCapital = clean.openingCapital,
+                openingIncome = clean.openingIncome,
+                openingExpenses = clean.openingExpenses,
+                targetReserve = clean.targetReserve,
+                closingCycleDays = clean.closingCycleDays,
+                cycleStartMillis = clean.cycleStartMillis,
+                syncPending = true
+            )
+        )
+        return try {
+            requireActiveSession(userId)
+            if (isFirebaseUserActive(userId)) {
+                userDoc(userId).collection("wallets").document(docId).set(clean.toCreateMap()).await()
+            }
+            supabaseMirror.upsertWallet(clean, supabaseTokenProvider())
+            dao.upsertWallet(
+                CachedWalletEntity(
+                    id = docId,
+                    userId = userId,
+                    workspaceId = clean.workspaceId,
+                    name = clean.name,
+                    walletType = clean.walletType,
+                    countryCode = clean.countryCode,
+                    countryName = clean.countryName,
+                    currencyCode = clean.currencyCode,
+                    currencySymbol = clean.currencySymbol,
+                    openingCapital = clean.openingCapital,
+                    openingIncome = clean.openingIncome,
+                    openingExpenses = clean.openingExpenses,
+                    targetReserve = clean.targetReserve,
+                    closingCycleDays = clean.closingCycleDays,
+                    cycleStartMillis = clean.cycleStartMillis,
+                    syncPending = false
+                )
+            )
+            // Seed opening income & expenses into real user ledger if entered > 0 during wallet generation
+            if (clean.openingIncome > 0.0) {
+                addTransaction(
+                    userId,
+                    BusinessTransaction(
+                        walletId = docId,
+                        title = "${clean.name} Opening Revenue",
+                        txType = TxType.INCOME.name,
+                        category = clean.typeEnum().label,
+                        amount = clean.openingIncome,
+                        status = TxStatus.PAID.name,
+                        notes = "Entered at wallet generation (${clean.currencyCode})"
+                    )
+                )
+            }
+            if (clean.openingExpenses > 0.0) {
+                addTransaction(
+                    userId,
+                    BusinessTransaction(
+                        walletId = docId,
+                        title = "${clean.name} Opening Expenses",
+                        txType = TxType.EXPENSE.name,
+                        category = clean.typeEnum().label,
+                        amount = clean.openingExpenses,
+                        status = TxStatus.PAID.name,
+                        notes = "Entered at wallet generation (${clean.currencyCode})"
+                    )
+                )
+            }
+            Result.success(clean)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/$userId/wallets/$docId")
+            Result.success(clean)
+        }
+    }
+
+    // --- Weekly AI Wallet Todos ---
+    fun observeWalletTodos(userId: String): Flow<List<WalletTodoItem>> =
+        if (!isFirebaseUserActive(userId)) {
+            observeOfflineWalletTodos(userId)
+        } else {
+            userDoc(userId).collection("wallet_todos")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(WalletTodoItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedWith(compareByDescending<WalletTodoItem> { it.weekNumber }.thenByDescending { it.createdAt?.toDate()?.time ?: it.createdAtMillis })
+                }
+                .onEach { remote ->
+                    dao.clearSyncedWalletTodos(userId)
+                    dao.upsertWalletTodos(
+                        remote.map { t ->
+                            CachedWalletTodoEntity(
+                                id = t.id,
+                                userId = userId,
+                                workspaceId = t.workspaceId,
+                                walletId = t.walletId,
+                                weekNumber = t.weekNumber,
+                                title = t.title,
+                                suggestion = t.suggestion,
+                                category = t.category,
+                                status = t.status,
+                                createdAtMillis = t.createdAt?.toDate()?.time ?: t.createdAtMillis,
+                                syncPending = false
+                            )
+                        }
+                    )
+                }
+        }
+
+    fun observeOfflineWalletTodos(userId: String): Flow<List<WalletTodoItem>> =
+        dao.observeWalletTodos(userId).map { list ->
+            list.map {
+                WalletTodoItem(
+                    id = it.id,
+                    userId = it.userId,
+                    workspaceId = it.workspaceId,
+                    walletId = it.walletId,
+                    weekNumber = it.weekNumber,
+                    title = it.title,
+                    suggestion = it.suggestion,
+                    category = it.category,
+                    status = it.status,
+                    createdAtMillis = it.createdAtMillis
+                )
+            }
+        }
+
+    suspend fun addWalletTodos(userId: String, items: List<WalletTodoItem>): Result<Unit> {
+        return try {
+            requireActiveSession(userId)
+            val fbActive = isFirebaseUserActive(userId)
+            val token = supabaseTokenProvider()
+            items.forEach { raw ->
+                val docId = raw.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(20) }
+                val clean = raw.copy(id = docId, userId = userId)
+                dao.upsertWalletTodo(
+                    CachedWalletTodoEntity(
+                        id = docId,
+                        userId = userId,
+                        workspaceId = clean.workspaceId,
+                        walletId = clean.walletId,
+                        weekNumber = clean.weekNumber,
+                        title = clean.title,
+                        suggestion = clean.suggestion,
+                        category = clean.category,
+                        status = clean.status,
+                        createdAtMillis = clean.createdAtMillis,
+                        syncPending = !fbActive
+                    )
+                )
+                if (fbActive) {
+                    userDoc(userId).collection("wallet_todos").document(docId).set(clean.toCreateMap()).await()
+                }
+                supabaseMirror.upsertWalletTodo(clean, token)
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/$userId/wallet_todos")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateWalletTodoStatus(userId: String, todoId: String, status: TodoStatus): Result<Unit> {
+        val path = "users/$userId/wallet_todos/$todoId"
+        return try {
+            requireActiveSession(userId)
+            dao.updateWalletTodoStatus(userId, todoId, status.name, syncPending = !isFirebaseUserActive(userId))
+            if (isFirebaseUserActive(userId)) {
+                userDoc(userId).collection("wallet_todos").document(todoId)
+                    .update(mapOf("status" to status.name, "updatedAt" to FieldValue.serverTimestamp()))
+                    .await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Fetches remote subscription grant issued by admin traxxiontech@gmail.com
+     * from Firestore (/subscription_grants + /users/{uid}) or Supabase (pocketceo_subscriptions),
+     * automatically depreciating expired entitlements back to FREE.
+     */
+    suspend fun fetchRemoteSubscriptionGrant(userId: String, email: String): SubscriptionGrant? {
+        val normalizedEmail = email.trim().lowercase()
+        val now = System.currentTimeMillis()
+        try {
+            if (isFirebaseUserActive(userId) && db != null) {
+                // Check /subscription_grants matching userId or email
+                val byUidSnap = db.collection("subscription_grants")
+                    .whereEqualTo("userId", userId)
+                    .limit(1)
+                    .get()
+                    .await()
+                val grantDoc = byUidSnap.documents.firstOrNull()
+                    ?: if (normalizedEmail.isNotBlank()) {
+                        db.collection("subscription_grants")
+                            .whereEqualTo("email", normalizedEmail)
+                            .limit(1)
+                            .get()
+                            .await()
+                            .documents
+                            .firstOrNull()
+                    } else null
+
+                if (grantDoc != null && grantDoc.exists()) {
+                    val grant = grantDoc.toObject(SubscriptionGrant::class.java)
+                    if (grant != null) {
+                        val effective = grant.effectiveTier(now)
+                        return grant.copy(
+                            tier = effective.name,
+                            expiresAtMillis = if (effective == SubscriptionTier.FREE) 0L else grant.expiresAtMillis
+                        )
+                    }
+                }
+
+                // Fallback to /users/{uid} fields if admin updated user profile directly
+                val userSnap = userDoc(userId).get().await()
+                if (userSnap.exists()) {
+                    val prof = userSnap.toObject(BusinessProfile::class.java)
+                    if (prof != null) {
+                        val rawTier = safeEnumValueOf(prof.subscriptionTier, SubscriptionTier.FREE)
+                        val effective = resolveEffectiveTier(rawTier, prof.subscriptionExpiresAtMillis, now)
+                        if (rawTier != SubscriptionTier.FREE || prof.subscriptionExpiresAtMillis > 0L) {
+                            return SubscriptionGrant(
+                                id = userId,
+                                email = prof.email.ifBlank { normalizedEmail },
+                                userId = userId,
+                                tier = effective.name,
+                                billingCycle = safeEnumValueOf(prof.subscriptionBillingCycle, BillingCycle.MONTHLY).name,
+                                expiresAtMillis = if (effective == SubscriptionTier.FREE) 0L else prof.subscriptionExpiresAtMillis,
+                                grantedBy = prof.grantedByAdminEmail.ifBlank { SUPER_ADMIN_EMAIL }
+                            )
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("BusinessRepo", "Firestore subscription grant check skipped: ${e.message}")
+        }
+
+        // Check Supabase pocketceo_subscriptions table
+        return supabaseMirror.fetchSubscriptionGrant(
+            email = normalizedEmail,
+            userId = userId,
+            bearerToken = supabaseTokenProvider()
+        )
+    }
+
+    // --- Transactions ---
     fun observeTransactions(userId: String): Flow<List<BusinessTransaction>> =
         if (!isFirebaseUserActive(userId)) {
             observeOfflineTransactions(userId)
@@ -104,6 +541,7 @@ class BusinessRepository(
                             CachedTransactionEntity(
                                 id = tx.id,
                                 userId = userId,
+                                walletId = tx.walletId,
                                 title = tx.title,
                                 txType = tx.txType,
                                 category = tx.category,
@@ -126,6 +564,7 @@ class BusinessRepository(
                 BusinessTransaction(
                     id = it.id,
                     userId = it.userId,
+                    walletId = it.walletId,
                     title = it.title,
                     txType = it.txType,
                     category = it.category,
@@ -333,7 +772,10 @@ class BusinessRepository(
         businessName: String,
         currencySymbol: String,
         taxRatePercent: Double,
-        tier: SubscriptionTier = SubscriptionTier.FREE
+        ownerName: String = "",
+        email: String = "",
+        photoUrl: String = "",
+        businessCategories: String = ""
     ): Result<Unit> {
         val path = "users/$userId"
         return try {
@@ -343,22 +785,28 @@ class BusinessRepository(
                 if (!snap.exists()) {
                     val profile = BusinessProfile(
                         userId = userId,
+                        ownerName = ownerName,
+                        email = email,
+                        photoUrl = photoUrl,
                         businessName = businessName,
+                        businessCategories = businessCategories,
                         currencySymbol = currencySymbol,
                         taxRatePercent = taxRatePercent,
-                        subscriptionTier = tier.name
+                        subscriptionTier = SubscriptionTier.FREE.name
                     )
-                    userDoc(userId).set(profile.toCreateMap()).await()
+                    userDoc(userId).set(profile.toCreateMap(allowTier = SubscriptionTier.FREE)).await()
                 } else {
-                    userDoc(userId).update(
-                        mapOf(
-                            "businessName" to businessName.trim().take(80).ifBlank { "My Business" },
-                            "currencySymbol" to currencySymbol.trim().take(6).ifBlank { "$" },
-                            "taxRatePercent" to taxRatePercent.coerceIn(0.0, 100.0),
-                            "subscriptionTier" to tier.name,
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    ).await()
+                    val updates = mutableMapOf<String, Any>(
+                        "businessName" to businessName.trim().take(80).ifBlank { "My Business" },
+                        "currencySymbol" to currencySymbol.trim().take(6).ifBlank { "$" },
+                        "taxRatePercent" to taxRatePercent.coerceIn(0.0, 100.0),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                    if (ownerName.isNotBlank()) updates["ownerName"] = ownerName.trim().take(100)
+                    if (email.isNotBlank()) updates["email"] = email.trim().take(140)
+                    if (photoUrl.isNotBlank()) updates["photoUrl"] = photoUrl.trim().take(500)
+                    if (businessCategories.isNotBlank()) updates["businessCategories"] = businessCategories.trim().take(400)
+                    userDoc(userId).update(updates).await()
                 }
             }
             Result.success(Unit)
@@ -374,6 +822,7 @@ class BusinessRepository(
         val docId = tx.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(20) }
         val path = "users/$userId/transactions/$docId"
         val clean = tx.copy(
+            id = docId,
             userId = userId,
             title = tx.title.trim().take(120).ifBlank { "Entry" },
             txType = tx.typeEnum().name,
@@ -385,6 +834,7 @@ class BusinessRepository(
             CachedTransactionEntity(
                 id = docId,
                 userId = userId,
+                walletId = clean.walletId,
                 title = clean.title,
                 txType = clean.txType,
                 category = clean.category,
@@ -407,6 +857,7 @@ class BusinessRepository(
             supabaseMirror.upsertTransaction(
                 id = docId,
                 userId = userId,
+                walletId = clean.walletId,
                 title = clean.title,
                 txType = clean.txType,
                 category = clean.category,
@@ -419,6 +870,7 @@ class BusinessRepository(
                 CachedTransactionEntity(
                     id = docId,
                     userId = userId,
+                    walletId = clean.walletId,
                     title = clean.title,
                     txType = clean.txType,
                     category = clean.category,
@@ -686,11 +1138,78 @@ class BusinessRepository(
             val fbActive = isFirebaseUserActive(userId)
             val token = supabaseTokenProvider()
             var syncedCount = 0
+
+            dao.getPendingWorkspaces(userId).forEach { entity ->
+                val ws = WorkspaceRecord(
+                    id = entity.id,
+                    userId = userId,
+                    name = entity.name,
+                    workspaceKind = entity.workspaceKind,
+                    categories = entity.categories,
+                    maxWallets = entity.maxWallets,
+                    createdAtMillis = entity.createdAtMillis
+                )
+                if (fbActive) {
+                    userDoc(userId).collection("workspaces").document(entity.id).set(ws.toCreateMap()).await()
+                }
+                supabaseMirror.upsertWorkspace(ws, token)
+                dao.upsertWorkspace(entity.copy(syncPending = false))
+                syncedCount++
+            }
+
+            dao.getPendingWallets(userId).forEach { entity ->
+                val wallet = WalletAccount(
+                    id = entity.id,
+                    userId = userId,
+                    workspaceId = entity.workspaceId,
+                    name = entity.name,
+                    walletType = entity.walletType,
+                    countryCode = entity.countryCode,
+                    countryName = entity.countryName,
+                    currencyCode = entity.currencyCode,
+                    currencySymbol = entity.currencySymbol,
+                    openingCapital = entity.openingCapital,
+                    openingIncome = entity.openingIncome,
+                    openingExpenses = entity.openingExpenses,
+                    targetReserve = entity.targetReserve,
+                    closingCycleDays = entity.closingCycleDays,
+                    cycleStartMillis = entity.cycleStartMillis
+                )
+                if (fbActive) {
+                    userDoc(userId).collection("wallets").document(entity.id).set(wallet.toCreateMap()).await()
+                }
+                supabaseMirror.upsertWallet(wallet, token)
+                dao.upsertWallet(entity.copy(syncPending = false))
+                syncedCount++
+            }
+
+            dao.getPendingWalletTodos(userId).forEach { entity ->
+                val todo = WalletTodoItem(
+                    id = entity.id,
+                    userId = userId,
+                    workspaceId = entity.workspaceId,
+                    walletId = entity.walletId,
+                    weekNumber = entity.weekNumber,
+                    title = entity.title,
+                    suggestion = entity.suggestion,
+                    category = entity.category,
+                    status = entity.status,
+                    createdAtMillis = entity.createdAtMillis
+                )
+                if (fbActive) {
+                    userDoc(userId).collection("wallet_todos").document(entity.id).set(todo.toCreateMap()).await()
+                }
+                supabaseMirror.upsertWalletTodo(todo, token)
+                dao.upsertWalletTodo(entity.copy(syncPending = false))
+                syncedCount++
+            }
+
             dao.getPendingTransactions(userId).forEach { entity ->
                 if (fbActive) {
                     val tx = BusinessTransaction(
                         id = entity.id,
                         userId = userId,
+                        walletId = entity.walletId,
                         title = entity.title,
                         txType = entity.txType,
                         category = entity.category,
@@ -705,6 +1224,7 @@ class BusinessRepository(
                 supabaseMirror.upsertTransaction(
                     id = entity.id,
                     userId = userId,
+                    walletId = entity.walletId,
                     title = entity.title,
                     txType = entity.txType,
                     category = entity.category,
@@ -716,6 +1236,7 @@ class BusinessRepository(
                 dao.upsertTransaction(entity.copy(syncPending = false))
                 syncedCount++
             }
+
             dao.getPendingProducts(userId).forEach { entity ->
                 if (fbActive) {
                     val prod = InventoryProduct(
@@ -784,57 +1305,6 @@ class BusinessRepository(
             throw e
         } catch (e: Exception) {
             Log.w("BusinessRepo", "Pending offline sync paused", e)
-            Result.failure(e)
-        }
-    }
-
-    /**
-     * Only called when user explicitly chooses "Load Starter Template" during onboarding or profile setup.
-     */
-    suspend fun seedStarterWorkspace(userId: String): Result<Unit> {
-        return try {
-            requireActiveSession(userId)
-            val starterTxs = listOf(
-                BusinessTransaction(title = "POS Morning Coffee Batch", txType = TxType.INCOME.name, category = "Retail Sales", amount = 840.0, status = TxStatus.PAID.name, counterparty = "Walk-in Customers"),
-                BusinessTransaction(title = "B2B Cafe Supply Invoice #402", txType = TxType.INVOICE.name, category = "Wholesale", amount = 2450.0, status = TxStatus.PENDING.name, counterparty = "Savanna Bistro"),
-                BusinessTransaction(title = "Green Bean Restock", txType = TxType.EXPENSE.name, category = "Inventory", amount = 620.0, status = TxStatus.PAID.name, counterparty = "Eastern Highlands Co."),
-                BusinessTransaction(title = "Equipment Lease & Utilities", txType = TxType.EXPENSE.name, category = "Operations", amount = 390.0, status = TxStatus.PAID.name, counterparty = "City Power"),
-                BusinessTransaction(title = "Corporate Catering Quote #88", txType = TxType.QUOTATION.name, category = "Events", amount = 1600.0, status = TxStatus.DRAFT.name, counterparty = "Harare Tech Summit")
-            )
-            starterTxs.forEach { addTransaction(userId, it) }
-
-            val starterProducts = listOf(
-                InventoryProduct(name = "Arabica Roast 1kg", sku = "ARB-1000", category = "Coffee", supplier = "Highland Farms", warehouse = "Main Hub", costPrice = 11.0, sellPrice = 24.0, stockQty = 42, lowStockThreshold = 10),
-                InventoryProduct(name = "Cold Brew Concentrate", sku = "CLD-500", category = "Beverages", supplier = "In-House", warehouse = "Cold Store", costPrice = 4.5, sellPrice = 12.0, stockQty = 6, lowStockThreshold = 8),
-                InventoryProduct(name = "Ceramic Pour-Over Kit", sku = "EQP-204", category = "Hardware", supplier = "Craft Goods", warehouse = "Main Hub", costPrice = 18.0, sellPrice = 42.0, stockQty = 14, lowStockThreshold = 5)
-            )
-            starterProducts.forEach { addProduct(userId, it) }
-
-            val starterCustomers = listOf(
-                CustomerRecord(name = "Savanna Bistro", email = "orders@savannabistro.co.zw", phone = "+263 77 410 2200", loyaltyPoints = 480, totalSpent = 4820.0, notes = "Net-14 wholesale buyer"),
-                CustomerRecord(name = "Rudo Nyamande", email = "rudo.n@example.com", phone = "+263 71 220 9981", loyaltyPoints = 190, totalSpent = 940.0, notes = "Prefers single-origin medium roast")
-            )
-            starterCustomers.forEach { addCustomer(userId, it) }
-
-            val starterEmployees = listOf(
-                EmployeeRecord(name = "Tariro Moyo", role = "Store Manager", salaryMonthly = 1450.0, shift = "07:30 - 16:30", attendanceStatus = AttendanceStatus.PRESENT.name, performanceScore = 95),
-                EmployeeRecord(name = "Kudzai Chikomo", role = "Lead Barista & POS", salaryMonthly = 850.0, shift = "08:00 - 17:00", attendanceStatus = AttendanceStatus.PRESENT.name, performanceScore = 91)
-            )
-            starterEmployees.forEach { addEmployee(userId, it) }
-
-            addAlert(
-                userId,
-                BusinessAlert(
-                    title = "Fin Inventory Alert",
-                    message = "Cold Brew Concentrate is at 6 units (threshold 8). Consider reordering before weekend demand.",
-                    alertType = AlertType.LOW_STOCK.name,
-                    readFlag = false
-                )
-            )
-            Result.success(Unit)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
             Result.failure(e)
         }
     }

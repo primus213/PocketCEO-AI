@@ -72,3 +72,97 @@ create policy "pocketceo_transactions_own" on public.pocketceo_transactions
 create policy "pocketceo_products_own" on public.pocketceo_products
     for all using (auth.uid()::text = user_id)
     with check (auth.uid()::text = user_id);
+
+-- Workspaces & Wallets
+create table if not exists public.pocketceo_workspaces (
+    id text primary key,
+    user_id text not null,
+    name text not null,
+    workspace_kind text not null default 'DOMESTIC',
+    categories text not null default '',
+    max_wallets integer not null default 2,
+    created_at_millis bigint not null default 0,
+    updated_at timestamptz not null default now()
+);
+
+create table if not exists public.pocketceo_wallets (
+    id text primary key,
+    user_id text not null,
+    workspace_id text not null,
+    name text not null,
+    wallet_type text not null default 'BUSINESS',
+    country_code text not null default 'US',
+    country_name text not null default 'United States',
+    currency_code text not null default 'USD',
+    currency_symbol text not null default '$',
+    opening_capital double precision not null default 0,
+    opening_income double precision not null default 0,
+    opening_expenses double precision not null default 0,
+    target_reserve double precision not null default 0,
+    closing_cycle_days integer not null default 30,
+    cycle_start_millis bigint not null default 0,
+    created_at_millis bigint not null default 0,
+    updated_at timestamptz not null default now()
+);
+
+create table if not exists public.pocketceo_wallet_todos (
+    id text primary key,
+    user_id text not null,
+    workspace_id text not null,
+    wallet_id text not null,
+    week_number integer not null default 1,
+    title text not null,
+    suggestion text not null default '',
+    category text not null default 'General',
+    status text not null default 'PENDING',
+    created_at_millis bigint not null default 0,
+    updated_at timestamptz not null default now()
+);
+
+-- Admin-granted Subscriptions (managed by traxxiontech@gmail.com via Web Admin Console)
+create table if not exists public.pocketceo_subscriptions (
+    email text primary key,
+    user_id text,
+    full_name text not null default '',
+    tier text not null default 'FREE',
+    billing_cycle text not null default 'MONTHLY',
+    starts_at_millis bigint not null default 0,
+    expires_at_millis bigint not null default 0,
+    status text not null default 'ACTIVE',
+    granted_by text not null default 'traxxiontech@gmail.com',
+    notes text not null default '',
+    updated_at timestamptz not null default now()
+);
+
+alter table public.pocketceo_workspaces enable row level security;
+alter table public.pocketceo_wallets enable row level security;
+alter table public.pocketceo_wallet_todos enable row level security;
+alter table public.pocketceo_subscriptions enable row level security;
+
+create policy "pocketceo_workspaces_own" on public.pocketceo_workspaces
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_wallets_own" on public.pocketceo_wallets
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_wallet_todos_own" on public.pocketceo_wallet_todos
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_subscriptions_select_own_or_admin" on public.pocketceo_subscriptions
+    for select using (
+        lower(coalesce(auth.jwt() ->> 'email', '')) = 'traxxiontech@gmail.com'
+        or lower(email) = lower(coalesce(auth.jwt() ->> 'email', ''))
+        or auth.uid()::text = user_id
+    );
+
+create policy "pocketceo_subscriptions_admin_write" on public.pocketceo_subscriptions
+    for all using (
+        lower(coalesce(auth.jwt() ->> 'email', '')) = 'traxxiontech@gmail.com'
+    )
+    with check (
+        lower(coalesce(auth.jwt() ->> 'email', '')) = 'traxxiontech@gmail.com'
+    );
+

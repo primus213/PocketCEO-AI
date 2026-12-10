@@ -11,12 +11,17 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isSuperAdmin() {
+      return isSignedIn() &&
+             request.auth.token.email == 'traxxiontech@gmail.com';
+    }
+
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\.@\\-]+$');
     }
 
     function incoming() {
@@ -34,15 +39,76 @@ service cloud.firestore {
     function isValidBusinessProfile(data, userId) {
       return data.userId == userId &&
              data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 80 &&
-             data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 6 &&
+             data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 8 &&
              data.taxRatePercent is number && data.taxRatePercent >= 0 && data.taxRatePercent <= 100 &&
-             data.subscriptionTier in ['FREE', 'PRO', 'BUSINESS', 'ENTERPRISE'] &&
+             data.subscriptionTier in ['FREE', 'STANDARD', 'PRO', 'PREMIUM', 'ENTERPRISE'] &&
+             (!('ownerName' in data) || (data.ownerName is string && data.ownerName.size() <= 100)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 140)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 500)) &&
+             (!('businessCategories' in data) || (data.businessCategories is string && data.businessCategories.size() <= 400)) &&
+             (!('subscriptionBillingCycle' in data) || data.subscriptionBillingCycle in ['MONTHLY', 'YEARLY']) &&
+             (!('subscriptionExpiresAtMillis' in data) || (data.subscriptionExpiresAtMillis is int && data.subscriptionExpiresAtMillis >= 0)) &&
+             (!('grantedByAdminEmail' in data) || (data.grantedByAdminEmail is string && data.grantedByAdminEmail.size() <= 140)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSubscriptionGrant(data) {
+      return data.email is string && data.email.size() >= 3 && data.email.size() <= 140 &&
+             (!('userId' in data) || (data.userId is string && data.userId.size() <= 128)) &&
+             data.tier in ['FREE', 'STANDARD', 'PRO', 'PREMIUM', 'ENTERPRISE'] &&
+             data.billingCycle in ['MONTHLY', 'YEARLY'] &&
+             data.startsAtMillis is int && data.startsAtMillis >= 0 &&
+             data.expiresAtMillis is int && data.expiresAtMillis >= 0 &&
+             data.grantedBy == 'traxxiontech@gmail.com' &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWorkspace(data, userId) {
+      return data.userId == userId &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.workspaceKind in ['DOMESTIC', 'BUSINESS', 'CUSTOM'] &&
+             (!('categories' in data) || (data.categories is string && data.categories.size() <= 300)) &&
+             data.maxWallets is int && data.maxWallets >= 1 && data.maxWallets <= 20 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWallet(data, userId) {
+      return data.userId == userId &&
+             data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 128 &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 80 &&
+             data.walletType in ['BUSINESS', 'CHURCH', 'HOSPITAL', 'PERSONAL', 'HEALTH', 'FAMILY', 'SAVINGS', 'COMMUNITY', 'COMPANY'] &&
+             data.countryCode is string && data.countryCode.size() >= 2 && data.countryCode.size() <= 8 &&
+             (!('countryName' in data) || (data.countryName is string && data.countryName.size() <= 100)) &&
+             data.currencyCode is string && data.currencyCode.size() >= 1 && data.currencyCode.size() <= 8 &&
+             data.currencySymbol is string && data.currencySymbol.size() >= 1 && data.currencySymbol.size() <= 10 &&
+             data.openingCapital is number && data.openingCapital >= 0 && data.openingCapital <= 1000000000 &&
+             (!('openingIncome' in data) || (data.openingIncome is number && data.openingIncome >= 0 && data.openingIncome <= 1000000000)) &&
+             data.openingExpenses is number && data.openingExpenses >= 0 && data.openingExpenses <= 1000000000 &&
+             (!('targetReserve' in data) || (data.targetReserve is number && data.targetReserve >= 0 && data.targetReserve <= 1000000000)) &&
+             data.closingCycleDays is int && data.closingCycleDays >= 1 && data.closingCycleDays <= 90 &&
+             data.cycleStartMillis is int && data.cycleStartMillis >= 0 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidWalletTodo(data, userId) {
+      return data.userId == userId &&
+             data.workspaceId is string && data.workspaceId.size() >= 1 && data.workspaceId.size() <= 128 &&
+             data.walletId is string && data.walletId.size() >= 1 && data.walletId.size() <= 128 &&
+             data.weekNumber is int && data.weekNumber >= 1 && data.weekNumber <= 520 &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 160 &&
+             (!('suggestion' in data) || (data.suggestion is string && data.suggestion.size() <= 500)) &&
+             (!('category' in data) || (data.category is string && data.category.size() <= 60)) &&
+             data.status in ['PENDING', 'SUCCESS', 'FAILED'] &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
 
     function isValidTransaction(data, userId) {
       return data.userId == userId &&
+             (!('walletId' in data) || (data.walletId is string && data.walletId.size() <= 128)) &&
              data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
              data.txType in ['INCOME', 'EXPENSE', 'INVOICE', 'QUOTATION', 'BUDGET', 'LOAN'] &&
              data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
@@ -104,32 +170,84 @@ service cloud.firestore {
              isValidTimestamp(data.updatedAt);
     }
 
+    // Admin subscription grants managed exclusively by traxxiontech@gmail.com
+    match /subscription_grants/{grantId} {
+      allow get: if isSuperAdmin() || (isSignedIn() && (resource.data.userId == request.auth.uid || resource.data.email == request.auth.token.email));
+      allow list: if isSuperAdmin();
+      allow create, update: if isSuperAdmin() && isValidId(grantId) && isValidSubscriptionGrant(incoming());
+      allow delete: if isSuperAdmin();
+    }
+
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
-      allow list: if false;
-      allow create: if isOwner(userId) && isValidId(userId) &&
+      allow get: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId);
+      allow list: if isSuperAdmin();
+      allow create: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) &&
                        incoming().keys().hasAll(['userId', 'businessName', 'currencySymbol', 'taxRatePercent', 'subscriptionTier', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'businessName', 'currencySymbol', 'taxRatePercent', 'subscriptionTier', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'ownerName', 'email', 'photoUrl', 'businessName', 'businessCategories', 'currencySymbol', 'taxRatePercent', 'subscriptionTier', 'subscriptionBillingCycle', 'subscriptionExpiresAtMillis', 'grantedByAdminEmail', 'createdAt', 'updatedAt']) &&
+                       (isSuperAdmin() || incoming().subscriptionTier == 'FREE') &&
                        isValidBusinessProfile(incoming(), userId);
-      allow update: if isOwner(userId) && isValidId(userId) &&
+      allow update: if (isOwner(userId) || isSuperAdmin()) && isValidId(userId) &&
                        isValidBusinessProfile(incoming(), userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'currencySymbol', 'taxRatePercent', 'subscriptionTier', 'updatedAt']);
+                       (isSuperAdmin() || incoming().subscriptionTier == 'FREE' || incoming().subscriptionTier == existing().subscriptionTier) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['ownerName', 'email', 'photoUrl', 'businessName', 'businessCategories', 'currencySymbol', 'taxRatePercent', 'subscriptionTier', 'subscriptionBillingCycle', 'subscriptionExpiresAtMillis', 'grantedByAdminEmail', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /workspaces/{workspaceId} {
+        allow get: if isOwner(userId) && isValidId(workspaceId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(workspaceId) &&
+                         incoming().keys().hasAll(['userId', 'name', 'workspaceKind', 'maxWallets', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'name', 'workspaceKind', 'categories', 'maxWallets', 'createdAt', 'updatedAt']) &&
+                         isValidWorkspace(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(workspaceId) &&
+                         isValidWorkspace(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId) && isValidId(workspaceId);
+      }
+
+      match /wallets/{walletId} {
+        allow get: if isOwner(userId) && isValidId(walletId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(walletId) &&
+                         incoming().keys().hasAll(['userId', 'workspaceId', 'name', 'walletType', 'countryCode', 'currencyCode', 'currencySymbol', 'openingCapital', 'openingExpenses', 'closingCycleDays', 'cycleStartMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'workspaceId', 'name', 'walletType', 'countryCode', 'countryName', 'currencyCode', 'currencySymbol', 'openingCapital', 'openingIncome', 'openingExpenses', 'targetReserve', 'closingCycleDays', 'cycleStartMillis', 'createdAt', 'updatedAt']) &&
+                         isValidWallet(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(walletId) &&
+                         isValidWallet(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId) && isValidId(walletId);
+      }
+
+      match /wallet_todos/{todoId} {
+        allow get: if isOwner(userId) && isValidId(todoId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(todoId) &&
+                         incoming().keys().hasAll(['userId', 'workspaceId', 'walletId', 'weekNumber', 'title', 'status', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'workspaceId', 'walletId', 'weekNumber', 'title', 'suggestion', 'category', 'status', 'createdAt', 'updatedAt']) &&
+                         isValidWalletTodo(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(todoId) &&
+                         isValidWalletTodo(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt;
+        allow delete: if isOwner(userId) && isValidId(todoId);
+      }
 
       match /transactions/{txId} {
         allow get: if isOwner(userId) && isValidId(txId);
         allow list: if isOwner(userId);
         allow create: if isOwner(userId) && isValidId(txId) &&
                          incoming().keys().hasAll(['userId', 'title', 'txType', 'category', 'amount', 'status', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['userId', 'title', 'txType', 'category', 'amount', 'status', 'counterparty', 'notes', 'dueDateMillis', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['userId', 'walletId', 'title', 'txType', 'category', 'amount', 'status', 'counterparty', 'notes', 'dueDateMillis', 'createdAt', 'updatedAt']) &&
                          isValidTransaction(incoming(), userId);
         allow update: if isOwner(userId) && isValidId(txId) &&
                          isValidTransaction(incoming(), userId) &&
                          incoming().userId == existing().userId &&
                          incoming().createdAt == existing().createdAt &&
-                         incoming().diff(existing()).affectedKeys().hasOnly(['title', 'txType', 'category', 'amount', 'status', 'counterparty', 'notes', 'dueDateMillis', 'updatedAt']);
+                         incoming().diff(existing()).affectedKeys().hasOnly(['walletId', 'title', 'txType', 'category', 'amount', 'status', 'counterparty', 'notes', 'dueDateMillis', 'updatedAt']);
         allow delete: if isOwner(userId) && isValidId(txId);
       }
 

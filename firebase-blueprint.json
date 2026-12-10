@@ -2,25 +2,106 @@
   "entities": {
     "BusinessProfile": {
       "title": "BusinessProfile",
-      "description": "Authenticated user's business profile and preferences.",
+      "description": "Authenticated user's business profile, synced Google account details, categories, and subscription state.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
+        "ownerName": { "type": "string" },
+        "email": { "type": "string" },
+        "photoUrl": { "type": "string" },
         "businessName": { "type": "string" },
+        "businessCategories": { "type": "string" },
         "currencySymbol": { "type": "string" },
         "taxRatePercent": { "type": "number" },
-        "subscriptionTier": { "type": "string", "enum": ["FREE", "PRO", "BUSINESS", "ENTERPRISE"] },
+        "subscriptionTier": { "type": "string", "enum": ["FREE", "STANDARD", "PRO", "PREMIUM", "ENTERPRISE"] },
+        "subscriptionBillingCycle": { "type": "string", "enum": ["MONTHLY", "YEARLY"] },
+        "subscriptionExpiresAtMillis": { "type": "integer" },
+        "grantedByAdminEmail": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
       },
       "required": ["userId", "businessName", "currencySymbol", "taxRatePercent", "subscriptionTier", "createdAt", "updatedAt"]
     },
-    "BusinessTransaction": {
-      "title": "BusinessTransaction",
-      "description": "Financial transaction, invoice, quotation, budget, or loan record.",
+    "SubscriptionGrant": {
+      "title": "SubscriptionGrant",
+      "description": "Subscription grant issued by traxxiontech@gmail.com with strict monthly or yearly expiry.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string" },
+        "userId": { "type": "string" },
+        "tier": { "type": "string", "enum": ["FREE", "STANDARD", "PRO", "PREMIUM", "ENTERPRISE"] },
+        "billingCycle": { "type": "string", "enum": ["MONTHLY", "YEARLY"] },
+        "startsAtMillis": { "type": "integer" },
+        "expiresAtMillis": { "type": "integer" },
+        "grantedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "tier", "billingCycle", "startsAtMillis", "expiresAtMillis", "grantedBy", "updatedAt"]
+    },
+    "WorkspaceRecord": {
+      "title": "WorkspaceRecord",
+      "description": "User workspace (Domestic, Business, or custom) hosting up to 2 default wallets.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "workspaceKind": { "type": "string", "enum": ["DOMESTIC", "BUSINESS", "CUSTOM"] },
+        "categories": { "type": "string" },
+        "maxWallets": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "name", "workspaceKind", "maxWallets", "createdAt", "updatedAt"]
+    },
+    "WalletAccount": {
+      "title": "WalletAccount",
+      "description": "Typed financial wallet with international currency, opening capital/expenses, and 25-30 day closing cycle.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "name": { "type": "string" },
+        "walletType": { "type": "string", "enum": ["BUSINESS", "CHURCH", "HOSPITAL", "PERSONAL", "HEALTH", "FAMILY", "SAVINGS", "COMMUNITY", "COMPANY"] },
+        "countryCode": { "type": "string" },
+        "countryName": { "type": "string" },
+        "currencyCode": { "type": "string" },
+        "currencySymbol": { "type": "string" },
+        "openingCapital": { "type": "number" },
+        "openingIncome": { "type": "number" },
+        "openingExpenses": { "type": "number" },
+        "targetReserve": { "type": "number" },
+        "closingCycleDays": { "type": "integer" },
+        "cycleStartMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "workspaceId", "name", "walletType", "countryCode", "currencyCode", "currencySymbol", "openingCapital", "openingExpenses", "closingCycleDays", "cycleStartMillis", "createdAt", "updatedAt"]
+    },
+    "WalletTodoItem": {
+      "title": "WalletTodoItem",
+      "description": "AI-generated weekly wallet action item with success/failure tracking.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "workspaceId": { "type": "string" },
+        "walletId": { "type": "string" },
+        "weekNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "suggestion": { "type": "string" },
+        "category": { "type": "string" },
+        "status": { "type": "string", "enum": ["PENDING", "SUCCESS", "FAILED"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "workspaceId", "walletId", "weekNumber", "title", "status", "createdAt", "updatedAt"]
+    },
+    "BusinessTransaction": {
+      "title": "BusinessTransaction",
+      "description": "Financial transaction, invoice, quotation, budget, or loan record scoped optionally to a wallet.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "walletId": { "type": "string" },
         "title": { "type": "string" },
         "txType": { "type": "string", "enum": ["INCOME", "EXPENSE", "INVOICE", "QUOTATION", "BUDGET", "LOAN"] },
         "category": { "type": "string" },
@@ -29,8 +110,8 @@
         "counterparty": { "type": "string" },
         "notes": { "type": "string" },
         "dueDateMillis": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "title", "txType", "category", "amount", "status", "createdAt", "updatedAt"]
     },
@@ -49,8 +130,8 @@
         "sellPrice": { "type": "number" },
         "stockQty": { "type": "integer" },
         "lowStockThreshold": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "name", "sku", "category", "supplier", "warehouse", "costPrice", "sellPrice", "stockQty", "lowStockThreshold", "createdAt", "updatedAt"]
     },
@@ -66,8 +147,8 @@
         "loyaltyPoints": { "type": "integer" },
         "totalSpent": { "type": "number" },
         "notes": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "name", "email", "phone", "loyaltyPoints", "totalSpent", "createdAt", "updatedAt"]
     },
@@ -83,8 +164,8 @@
         "shift": { "type": "string" },
         "attendanceStatus": { "type": "string", "enum": ["PRESENT", "REMOTE", "LEAVE", "ABSENT"] },
         "performanceScore": { "type": "integer" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "name", "role", "salaryMonthly", "shift", "attendanceStatus", "performanceScore", "createdAt", "updatedAt"]
     },
@@ -98,8 +179,8 @@
         "message": { "type": "string" },
         "alertType": { "type": "string", "enum": ["LOW_STOCK", "INVOICE_DUE", "TAX_DEADLINE", "FIN_INSIGHT", "ACTIVITY_LOG"] },
         "readFlag": { "type": "boolean" },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Client submits FieldValue.serverTimestamp()" }
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "title", "message", "alertType", "readFlag", "createdAt", "updatedAt"]
     }
@@ -108,6 +189,22 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/BusinessProfile" },
       "description": "User business configuration document"
+    },
+    "/subscription_grants/{grantId}": {
+      "schema": { "$ref": "#/entities/SubscriptionGrant" },
+      "description": "Subscriptions granted by traxxiontech@gmail.com"
+    },
+    "/users/{userId}/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "User workspaces"
+    },
+    "/users/{userId}/wallets/{walletId}": {
+      "schema": { "$ref": "#/entities/WalletAccount" },
+      "description": "User wallet accounts"
+    },
+    "/users/{userId}/wallet_todos/{todoId}": {
+      "schema": { "$ref": "#/entities/WalletTodoItem" },
+      "description": "AI weekly wallet to-do tasks"
     },
     "/users/{userId}/transactions/{txId}": {
       "schema": { "$ref": "#/entities/BusinessTransaction" },

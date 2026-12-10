@@ -1,0 +1,19 @@
+{
+  "name": "pocketceo-web-admin",
+  "version": "1.0.0",
+  "description": "PocketCEO AI Subscription & Admin Grant Portal for traxxiontech@gmail.com — Vercel, Render, Railway & VPS compatible",
+  "main": "server.js",
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node --test test/admin.test.js"
+  },
+  "dependencies": {
+    "@supabase/supabase-js": "^2.47.10",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2"
+  }
+}

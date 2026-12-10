@@ -25,6 +25,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddShoppingCart
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.DocumentScanner
 import androidx.compose.material.icons.rounded.Inventory2
 import androidx.compose.material.icons.rounded.PictureAsPdf
@@ -58,6 +59,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.data.ai.AiDraftedLedgerEntry
 import com.example.data.model.InventoryProduct
 import com.example.data.model.TxStatus
 import com.example.data.model.TxType
@@ -73,6 +75,9 @@ fun OperationsScreen(
     state: WorkspaceUiState,
     initialTab: Int,
     receiptScanState: ReceiptScanUiState,
+    isDraftingLedger: Boolean,
+    onDraftLedgerWithAi: (prompt: String, onResult: (AiDraftedLedgerEntry) -> Unit) -> Unit,
+    onCheckExportQuota: (formatLabel: String) -> Boolean,
     onScanReceipt: (android.graphics.Bitmap) -> Unit,
     onResetReceiptScan: () -> Unit,
     onRecordTransaction: (String, TxType, String, Double, TxStatus, String?, String?) -> Unit,
@@ -83,10 +88,13 @@ fun OperationsScreen(
 ) {
     var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab) }
     var showAddTxDialog by remember { mutableStateOf(false) }
+    var showAiLedgerDialog by remember { mutableStateOf(false) }
     var showAddProductDialog by remember { mutableStateOf(false) }
     var prefillTitle by remember { mutableStateOf("") }
     var prefillAmount by remember { mutableStateOf("") }
     var prefillCategory by remember { mutableStateOf("Operations") }
+    var prefillCounterparty by remember { mutableStateOf("") }
+    var prefillNotes by remember { mutableStateOf("") }
     var prefillType by remember { mutableStateOf(TxType.EXPENSE) }
 
     val context = LocalContext.current
@@ -113,16 +121,19 @@ fun OperationsScreen(
             prefillTitle = receiptScanState.receipt.merchant
             prefillAmount = receiptScanState.receipt.totalAmount.toString()
             prefillCategory = receiptScanState.receipt.category
+            prefillCounterparty = receiptScanState.receipt.merchant
+            prefillNotes = receiptScanState.receipt.notes
             prefillType = TxType.EXPENSE
             showAddTxDialog = true
             onResetReceiptScan()
         }
     }
 
-    if (showAddTxDialog || showAddProductDialog) {
+    if (showAddTxDialog || showAddProductDialog || showAiLedgerDialog) {
         BackHandler {
             showAddTxDialog = false
             showAddProductDialog = false
+            showAiLedgerDialog = false
         }
     }
 
@@ -131,7 +142,7 @@ fun OperationsScreen(
             Tab(
                 selected = selectedTab == 0,
                 onClick = { selectedTab = 0 },
-                text = { Text("Finance") },
+                text = { Text("Finance & Ledger") },
                 modifier = Modifier.testTag("ops_tab_finance")
             )
             Tab(
@@ -152,6 +163,9 @@ fun OperationsScreen(
             0 -> FinanceTab(
                 state = state,
                 receiptScanState = receiptScanState,
+                isDraftingLedger = isDraftingLedger,
+                onOpenAiDraft = { showAiLedgerDialog = true },
+                onCheckExportQuota = onCheckExportQuota,
                 onScanReceiptClick = {
                     photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                 },
@@ -159,6 +173,8 @@ fun OperationsScreen(
                     prefillTitle = ""
                     prefillAmount = ""
                     prefillCategory = "General"
+                    prefillCounterparty = ""
+                    prefillNotes = ""
                     prefillType = TxType.INCOME
                     showAddTxDialog = true
                 },
@@ -176,11 +192,33 @@ fun OperationsScreen(
         }
     }
 
+    if (showAiLedgerDialog) {
+        AiWriteLedgerDialog(
+            currencyCode = state.activeWallet()?.currencyCode ?: "USD",
+            isDrafting = isDraftingLedger,
+            onDismiss = { showAiLedgerDialog = false },
+            onDraft = { naturalPrompt ->
+                onDraftLedgerWithAi(naturalPrompt) { drafted ->
+                    prefillTitle = drafted.title
+                    prefillType = drafted.txType
+                    prefillCategory = drafted.category
+                    prefillAmount = if (drafted.amount > 0.0) drafted.amount.toString() else ""
+                    prefillCounterparty = drafted.counterparty
+                    prefillNotes = drafted.notes
+                    showAiLedgerDialog = false
+                    showAddTxDialog = true
+                }
+            }
+        )
+    }
+
     if (showAddTxDialog) {
         AddTransactionDialog(
             initialTitle = prefillTitle,
             initialAmount = prefillAmount,
             initialCategory = prefillCategory,
+            initialCounterparty = prefillCounterparty,
+            initialNotes = prefillNotes,
             initialType = prefillType,
             onDismiss = { showAddTxDialog = false },
             onSave = { title, type, cat, amount, status, party, notes ->
@@ -205,16 +243,24 @@ fun OperationsScreen(
 private fun FinanceTab(
     state: WorkspaceUiState,
     receiptScanState: ReceiptScanUiState,
+    isDraftingLedger: Boolean,
+    onOpenAiDraft: () -> Unit,
+    onCheckExportQuota: (String) -> Boolean,
     onScanReceiptClick: () -> Unit,
     onNewTxClick: () -> Unit,
     onMarkTxPaid: (String) -> Unit
 ) {
     var filterType by remember { mutableStateOf<TxType?>(null) }
     val context = LocalContext.current
-    val cur = state.profile.currencySymbol
-    val filtered = remember(state.transactions, filterType) {
-        if (filterType == null) state.transactions
-        else state.transactions.filter { it.typeEnum() == filterType }
+    val activeWallet = state.activeWallet()
+    val cur = activeWallet?.currencySymbol ?: state.profile.currencySymbol
+    val scoped = remember(state.transactions, activeWallet?.id) {
+        if (activeWallet == null) state.transactions
+        else state.transactions.filter { it.walletId == null || it.walletId == activeWallet.id }
+    }
+    val filtered = remember(scoped, filterType) {
+        if (filterType == null) scoped
+        else scoped.filter { it.typeEnum() == filterType }
     }
 
     LazyColumn(
@@ -222,25 +268,51 @@ private fun FinanceTab(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        if (activeWallet != null) {
+            item {
+                Text(
+                    text = "Active Wallet Ledger: ${activeWallet.name} (${activeWallet.currencyCode})",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onNewTxClick,
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("add_transaction_button")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("New Entry / Invoice")
+                    Button(
+                        onClick = onNewTxClick,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("add_transaction_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New Ledger Entry")
+                    }
+                    OutlinedButton(
+                        onClick = onOpenAiDraft,
+                        enabled = !isDraftingLedger,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ai_write_ledger_button")
+                    ) {
+                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isDraftingLedger) "Writing..." else "AI Write Ledger")
+                    }
                 }
                 OutlinedButton(
                     onClick = onScanReceiptClick,
                     enabled = receiptScanState !is ReceiptScanUiState.Scanning,
-                    modifier = Modifier.testTag("scan_receipt_button")
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("scan_receipt_button")
                 ) {
                     if (receiptScanState is ReceiptScanUiState.Scanning) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
@@ -248,7 +320,7 @@ private fun FinanceTab(
                         Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
                     }
                     Spacer(Modifier.width(6.dp))
-                    Text("Scan Receipt")
+                    Text("Scan Receipt Photo with Fin AI")
                 }
             }
         }
@@ -292,7 +364,7 @@ private fun FinanceTab(
                     ) {
                         Icon(Icons.Rounded.Receipt, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            text = "No financial entries yet. Record income, expenses, invoices, budgets, or scan a receipt.",
+                            text = "No ledger entries yet. Tap New Ledger Entry or let Fin AI draft a record from plain language.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -337,12 +409,14 @@ private fun FinanceTab(
                                 if (tx.typeEnum() == TxType.INVOICE || tx.typeEnum() == TxType.QUOTATION) {
                                     IconButton(
                                         onClick = {
-                                            CsvExportHelper.shareInvoicePdf(
-                                                context = context,
-                                                businessName = state.profile.businessName,
-                                                currencySymbol = cur,
-                                                tx = tx
-                                            )
+                                            if (onCheckExportQuota("Invoice PDF")) {
+                                                CsvExportHelper.shareInvoicePdf(
+                                                    context = context,
+                                                    businessName = state.profile.businessName,
+                                                    currencySymbol = cur,
+                                                    tx = tx
+                                                )
+                                            }
                                         },
                                         modifier = Modifier
                                             .size(48.dp)
@@ -367,6 +441,51 @@ private fun FinanceTab(
             }
         }
     }
+}
+
+@Composable
+private fun AiWriteLedgerDialog(
+    currencyCode: String,
+    isDrafting: Boolean,
+    onDismiss: () -> Unit,
+    onDraft: (String) -> Unit
+) {
+    var prompt by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.AutoAwesome, contentDescription = null) },
+        title = { Text("Fin AI Ledger Writer ($currencyCode)") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Describe any transaction, invoice, tithe, medical bill, or expense. Fin AI will categorize accounts and amounts for your review.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = prompt,
+                    onValueChange = { prompt = it },
+                    label = { Text("e.g. Received 450 from Sunday offerings or Paid 120 electricity") },
+                    minLines = 3,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_ledger_prompt_input")
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onDraft(prompt) },
+                enabled = !isDrafting && prompt.isNotBlank(),
+                modifier = Modifier.testTag("ai_ledger_submit_btn")
+            ) {
+                Text(if (isDrafting) "Drafting..." else "Draft Entry")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }
 
 @Composable
@@ -568,6 +687,8 @@ private fun AddTransactionDialog(
     initialTitle: String,
     initialAmount: String,
     initialCategory: String,
+    initialCounterparty: String,
+    initialNotes: String,
     initialType: TxType,
     onDismiss: () -> Unit,
     onSave: (String, TxType, String, Double, TxStatus, String?, String?) -> Unit
@@ -575,7 +696,8 @@ private fun AddTransactionDialog(
     var title by remember { mutableStateOf(initialTitle) }
     var amountText by remember { mutableStateOf(initialAmount) }
     var category by remember { mutableStateOf(initialCategory) }
-    var counterparty by remember { mutableStateOf("") }
+    var counterparty by remember { mutableStateOf(initialCounterparty) }
+    var notes by remember { mutableStateOf(initialNotes) }
     var selectedType by remember { mutableStateOf(initialType) }
     var selectedStatus by remember { mutableStateOf(TxStatus.PAID) }
 
@@ -599,7 +721,7 @@ private fun AddTransactionDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Title / Description") },
+                    label = { Text("Title / Account Label") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -621,7 +743,14 @@ private fun AddTransactionDialog(
                 OutlinedTextField(
                     value = counterparty,
                     onValueChange = { counterparty = it },
-                    label = { Text("Client / Vendor (optional)") },
+                    label = { Text("Client / Vendor / Member (optional)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = notes,
+                    onValueChange = { notes = it },
+                    label = { Text("Notes (optional)") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -641,7 +770,15 @@ private fun AddTransactionDialog(
                 onClick = {
                     val amt = amountText.toDoubleOrNull() ?: 0.0
                     if (title.isNotBlank() && amt >= 0.0) {
-                        onSave(title, selectedType, category.ifBlank { "General" }, amt, selectedStatus, counterparty, null)
+                        onSave(
+                            title,
+                            selectedType,
+                            category.ifBlank { "General" },
+                            amt,
+                            selectedStatus,
+                            counterparty.ifBlank { null },
+                            notes.ifBlank { null }
+                        )
                     }
                 }
             ) {

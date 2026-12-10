@@ -56,6 +56,7 @@ jobs:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
           SUPABASE_PUBLISHABLE_KEY: ${{ secrets.SUPABASE_PUBLISHABLE_KEY }}
+          FIN_AI_API_KEY: ${{ secrets.FIN_AI_API_KEY }}
         run: |
           if [ ! -f debug.keystore ]; then
             if [ -f debug.keystore.base64 ]; then
@@ -78,6 +79,9 @@ jobs:
           fi
           if [ -n "$SUPABASE_PUBLISHABLE_KEY" ]; then
             printf '\nSUPABASE_PUBLISHABLE_KEY=%s\n' "$SUPABASE_PUBLISHABLE_KEY" >> .env
+          fi
+          if [ -n "$FIN_AI_API_KEY" ]; then
+            printf '\nFIN_AI_API_KEY=%s\n' "$FIN_AI_API_KEY" >> .env
           fi
 
       - name: Ensure Gradle wrapper is executable

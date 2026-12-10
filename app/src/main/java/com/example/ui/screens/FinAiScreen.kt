@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -56,6 +55,8 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.ai.FinRole
+import com.example.data.model.SubscriptionTier
+import com.example.data.model.UsageQuotaSnapshot
 import com.example.ui.components.FinFontStyle
 import com.example.ui.components.FinGlyphKind
 import com.example.ui.components.FinGummyGlyphBadge
@@ -68,10 +69,9 @@ import com.example.ui.viewmodel.FinChatMessage
 private val FIN_PROMPT_CHIPS = listOf(
     "How can I increase my profits? Show a KaTeX margin formula & Plan",
     "Predict next month's revenue and ask me any missing inputs",
-    "Analyze my cash flow & break-even point",
-    "Forecast inventory reorder points",
-    "Create a 30-day marketing campaign plan",
-    "Calculate my estimated taxes",
+    "Analyze my active wallet closing delta & cash runway",
+    "Build this week's financial improvement checklist",
+    "Create a 30-day growth campaign plan",
     "Who created Fin and PocketCEO AI?"
 )
 
@@ -79,6 +79,9 @@ private val FIN_PROMPT_CHIPS = listOf(
 fun FinAiScreen(
     selectedRole: FinRole,
     fontStyle: FinFontStyle,
+    effectiveTier: SubscriptionTier,
+    usageQuota: UsageQuotaSnapshot,
+    aiEngineLabel: String,
     messages: List<FinChatMessage>,
     streamingReply: String?,
     isStreaming: Boolean,
@@ -94,6 +97,12 @@ fun FinAiScreen(
     var inputText by remember { mutableStateOf("") }
     var showPlanCard by remember { mutableStateOf(messages.isEmpty() || planState != AiPlanUiState.Idle) }
 
+    val quotaText = if (effectiveTier.isUnlimitedAi()) {
+        "${effectiveTier.displayName} · Unlimited AI Chats · $aiEngineLabel"
+    } else {
+        "${effectiveTier.displayName} · Today ${usageQuota.aiChatsToday}/${effectiveTier.maxAiDailyChats} · Month ${usageQuota.aiChatsMonth}/${effectiveTier.maxAiMonthlyChats}"
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -107,7 +116,6 @@ fun FinAiScreen(
                 )
             )
     ) {
-        // ChatGPT-style Clean Top Bar with Mascot, New Chat, and Font Switcher
         Surface(
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
             tonalElevation = 2.dp
@@ -144,9 +152,9 @@ fun FinAiScreen(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "PocketCEO LLC · Traxxion Tech",
+                                text = quotaText,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                color = MaterialTheme.colorScheme.primary
                             )
                         }
                     }
@@ -175,7 +183,6 @@ fun FinAiScreen(
                     }
                 }
 
-                // 8 Executive Role Chips
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     items(FinRole.entries) { role ->
                         FilterChip(
@@ -187,7 +194,6 @@ fun FinAiScreen(
                     }
                 }
 
-                // Reply Font Style Switcher (Sans / Serif / Mono)
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -227,7 +233,6 @@ fun FinAiScreen(
             }
         }
 
-        // ChatGPT-like Scrolling Stream
         LazyColumn(
             modifier = Modifier
                 .weight(1f)
@@ -347,13 +352,13 @@ fun FinAiScreen(
                                 contentScale = ContentScale.Crop
                             )
                             Text(
-                                text = "Ask Fin Anything About Your Business",
+                                text = "Ask Fin Anything About Your Workspaces & Wallets",
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 textAlign = TextAlign.Center
                             )
                             Text(
-                                text = "Supports rich formatting, KaTeX equations, interactive Question Windows awaiting your input, and Plan Windows tracking Done, Pending, and Failed steps.",
+                                text = "Powered by $aiEngineLabel · Supports rich formatting, KaTeX equations, interactive Question Windows, and Plan Windows.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
@@ -416,7 +421,7 @@ fun FinAiScreen(
                             id = "streaming",
                             isUser = false,
                             roleLabel = "Fin · ${selectedRole.label} · Analyzing",
-                            text = streamingReply.ifBlank { "Analyzing live business numbers..." }
+                            text = streamingReply.ifBlank { "Analyzing live workspace & wallet numbers..." }
                         ),
                         fontStyle = fontStyle,
                         onSubmitQuestionReply = onAskFin,
@@ -426,7 +431,6 @@ fun FinAiScreen(
             }
         }
 
-        // ChatGPT-style Floating Liquid Glass Composer
         Surface(
             modifier = Modifier
                 .fillMaxWidth()

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ai.AiDraftedLedgerEntry
 import com.example.data.ai.ExtractedReceipt
 import com.example.data.ai.FinActionPlan
 import com.example.data.ai.FinAiRepository
@@ -13,6 +14,7 @@ import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
 import com.example.data.model.AlertType
 import com.example.data.model.AttendanceStatus
+import com.example.data.model.BillingCycle
 import com.example.data.model.BusinessAlert
 import com.example.data.model.BusinessProfile
 import com.example.data.model.BusinessTransaction
@@ -20,8 +22,16 @@ import com.example.data.model.CustomerRecord
 import com.example.data.model.EmployeeRecord
 import com.example.data.model.InventoryProduct
 import com.example.data.model.SubscriptionTier
+import com.example.data.model.TodoStatus
 import com.example.data.model.TxStatus
 import com.example.data.model.TxType
+import com.example.data.model.UsageQuotaSnapshot
+import com.example.data.model.WalletAccount
+import com.example.data.model.WalletTodoItem
+import com.example.data.model.WorkspaceKind
+import com.example.data.model.WorkspaceRecord
+import com.example.data.model.resolveEffectiveTier
+import com.example.data.model.safeEnumValueOf
 import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.repository.BusinessRepository
 import com.example.security.FinNotificationHelper
@@ -86,6 +96,12 @@ sealed interface ReceiptScanUiState {
 data class WorkspaceUiState(
     val profile: BusinessProfile = BusinessProfile(),
     val extendedProfile: ExtendedAccountProfile = ExtendedAccountProfile(),
+    val workspaces: List<WorkspaceRecord> = emptyList(),
+    val wallets: List<WalletAccount> = emptyList(),
+    val walletTodos: List<WalletTodoItem> = emptyList(),
+    val activeWorkspaceId: String = "",
+    val activeWalletId: String = "",
+    val usageQuota: UsageQuotaSnapshot = UsageQuotaSnapshot(),
     val transactions: List<BusinessTransaction> = emptyList(),
     val products: List<InventoryProduct> = emptyList(),
     val customers: List<CustomerRecord> = emptyList(),
@@ -94,7 +110,19 @@ data class WorkspaceUiState(
     val kpis: DashboardKpis = DashboardKpis(),
     val syncError: String? = null,
     val statusBanner: String? = null
-)
+) {
+    fun activeWorkspace(): WorkspaceRecord? =
+        workspaces.firstOrNull { it.id == activeWorkspaceId } ?: workspaces.firstOrNull()
+
+    fun activeWallet(): WalletAccount? {
+        val ws = activeWorkspace()
+        return wallets.firstOrNull { it.id == activeWalletId }
+            ?: wallets.firstOrNull { ws == null || it.workspaceId == ws.id }
+            ?: wallets.firstOrNull()
+    }
+
+    fun effectiveTier(): SubscriptionTier = extendedProfile.effectiveTier()
+}
 
 class PocketCeoViewModel(
     private val repository: BusinessRepository,
@@ -102,6 +130,7 @@ class PocketCeoViewModel(
     private val preferences: PreferencesManager,
     private val supabaseMirror: SupabaseMirrorClient,
     private val currentUserId: String,
+    private val currentUserEmail: String = "",
     private val supabaseBearerTokenProvider: () -> String? = { null }
 ) : ViewModel() {
 
@@ -109,6 +138,36 @@ class PocketCeoViewModel(
     private val _syncError = MutableStateFlow<String?>(null)
     private val _isSavingProfile = MutableStateFlow(false)
     val isSavingProfile: StateFlow<Boolean> = _isSavingProfile.asStateFlow()
+
+    private val _isGeneratingTodos = MutableStateFlow(false)
+    val isGeneratingTodos: StateFlow<Boolean> = _isGeneratingTodos.asStateFlow()
+
+    private val _isDiagnosingWallet = MutableStateFlow(false)
+    val isDiagnosingWallet: StateFlow<Boolean> = _isDiagnosingWallet.asStateFlow()
+
+    private val _walletDiagnosisPreview = MutableStateFlow<String?>(null)
+    val walletDiagnosisPreview: StateFlow<String?> = _walletDiagnosisPreview.asStateFlow()
+
+    private val _isDraftingLedger = MutableStateFlow(false)
+    val isDraftingLedger: StateFlow<Boolean> = _isDraftingLedger.asStateFlow()
+
+    private val workspacesFlow = repository.observeWorkspaces(currentUserId)
+        .catch { error ->
+            unwrapFirestoreError(error, "workspaces")
+            repository.observeOfflineWorkspaces(currentUserId).collect { emit(it) }
+        }
+
+    private val walletsFlow = repository.observeWallets(currentUserId)
+        .catch { error ->
+            unwrapFirestoreError(error, "wallets")
+            repository.observeOfflineWallets(currentUserId).collect { emit(it) }
+        }
+
+    private val walletTodosFlow = repository.observeWalletTodos(currentUserId)
+        .catch { error ->
+            unwrapFirestoreError(error, "wallet_todos")
+            repository.observeOfflineWalletTodos(currentUserId).collect { emit(it) }
+        }
 
     private val transactionsFlow = repository.observeTransactions(currentUserId)
         .catch { error ->
@@ -153,41 +212,98 @@ class PocketCeoViewModel(
         .map<Boolean, Boolean?> { it }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), null)
 
-    val workspaceState: StateFlow<WorkspaceUiState> = combine(
-        combine(profileFlow, extendedProfileFlow, transactionsFlow, productsFlow) { p, ext, t, pr ->
-            listOf<Any?>(p, ext, t, pr)
+    private val activeWorkspaceIdFlow = preferences.observeActiveWorkspaceId(currentUserId)
+    private val activeWalletIdFlow = preferences.observeActiveWalletId(currentUserId)
+    private val usageQuotaFlow = preferences.observeUsageQuota(currentUserId)
+
+    private val coreStreamsFlow = combine(
+        combine(profileFlow, extendedProfileFlow, workspacesFlow, walletsFlow) { p, ext, ws, w ->
+            listOf<Any?>(p, ext, ws, w)
         },
-        combine(customersFlow, employeesFlow, alertsFlow) { c, e, a -> Triple(c, e, a) },
+        combine(walletTodosFlow, activeWorkspaceIdFlow, activeWalletIdFlow, usageQuotaFlow) { todos, aws, awl, quota ->
+            listOf<Any?>(todos, aws, awl, quota)
+        }
+    ) { a, b -> a + b }
+
+    private val businessDataFlow = combine(
+        combine(transactionsFlow, productsFlow, customersFlow) { t, pr, c -> Triple(t, pr, c) },
+        combine(employeesFlow, alertsFlow) { e, al -> e to al }
+    ) { left, right ->
+        listOf<Any?>(left.first, left.second, left.third, right.first, right.second)
+    }
+
+    val workspaceState: StateFlow<WorkspaceUiState> = combine(
+        coreStreamsFlow,
+        businessDataFlow,
         _syncError,
         _statusBanner
-    ) { leftList, right, err, banner ->
+    ) { core, biz, err, banner ->
         @Suppress("UNCHECKED_CAST")
-        val remoteProfile = leftList[0] as BusinessProfile?
-        val extProfile = leftList[1] as ExtendedAccountProfile
+        val remoteProfile = core[0] as BusinessProfile?
+        val extProfile = core[1] as ExtendedAccountProfile
         @Suppress("UNCHECKED_CAST")
-        val txs = leftList[2] as List<BusinessTransaction>
+        val workspaces = core[2] as List<WorkspaceRecord>
         @Suppress("UNCHECKED_CAST")
-        val products = leftList[3] as List<InventoryProduct>
+        val wallets = core[3] as List<WalletAccount>
+        @Suppress("UNCHECKED_CAST")
+        val todos = core[4] as List<WalletTodoItem>
+        val activeWsId = (core[5] as String).ifBlank { workspaces.firstOrNull()?.id.orEmpty() }
+        val activeWlId = (core[6] as String).ifBlank {
+            wallets.firstOrNull { it.workspaceId == activeWsId }?.id ?: wallets.firstOrNull()?.id.orEmpty()
+        }
+        val quota = core[7] as UsageQuotaSnapshot
 
-        val profile = remoteProfile ?: BusinessProfile(
+        @Suppress("UNCHECKED_CAST")
+        val txs = biz[0] as List<BusinessTransaction>
+        @Suppress("UNCHECKED_CAST")
+        val products = biz[1] as List<InventoryProduct>
+        @Suppress("UNCHECKED_CAST")
+        val customers = biz[2] as List<CustomerRecord>
+        @Suppress("UNCHECKED_CAST")
+        val employees = biz[3] as List<EmployeeRecord>
+        @Suppress("UNCHECKED_CAST")
+        val alerts = biz[4] as List<BusinessAlert>
+
+        val effectiveTier = extProfile.effectiveTier()
+        val activeWallet = wallets.firstOrNull { it.id == activeWlId }
+            ?: wallets.firstOrNull { it.workspaceId == activeWsId }
+            ?: wallets.firstOrNull()
+
+        val profile = (remoteProfile ?: BusinessProfile(
             userId = currentUserId,
+            ownerName = extProfile.ownerName,
+            email = extProfile.email.ifBlank { currentUserEmail },
+            photoUrl = extProfile.photoUrl,
             businessName = extProfile.businessName,
-            currencySymbol = extProfile.currencySymbol,
+            businessCategories = extProfile.customCategories.joinToString(", "),
+            currencySymbol = activeWallet?.currencySymbol ?: extProfile.currencySymbol,
             taxRatePercent = extProfile.taxRatePercent,
-            subscriptionTier = extProfile.subscriptionTier.name
-        )
-        val customers = right.first
-        val employees = right.second
-        val alerts = right.third
+            subscriptionTier = effectiveTier.name,
+            subscriptionBillingCycle = extProfile.billingCycle.name,
+            subscriptionExpiresAtMillis = extProfile.subscriptionExpiresAtMillis,
+            grantedByAdminEmail = extProfile.grantedByAdminEmail
+        )).let { base ->
+            base.copy(
+                currencySymbol = activeWallet?.currencySymbol ?: base.currencySymbol.ifBlank { extProfile.currencySymbol },
+                subscriptionTier = effectiveTier.name
+            )
+        }
+
         WorkspaceUiState(
             profile = profile,
             extendedProfile = extProfile,
+            workspaces = workspaces,
+            wallets = wallets,
+            walletTodos = todos,
+            activeWorkspaceId = activeWsId,
+            activeWalletId = activeWlId,
+            usageQuota = quota,
             transactions = txs,
             products = products,
             customers = customers,
             employees = employees,
             alerts = alerts,
-            kpis = computeKpis(txs, products, customers, employees),
+            kpis = computeKpis(txs, products, customers, employees, activeWallet),
             syncError = err,
             statusBanner = banner
         )
@@ -206,14 +322,19 @@ class PocketCeoViewModel(
     val notificationsEnabled: StateFlow<Boolean> = preferences.notificationsEnabled
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
 
-    val onboardingSeen: StateFlow<Boolean> = preferences.onboardingSeen
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+    val selectedLanguageCode: StateFlow<String> = preferences.selectedLanguageCode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), "en")
+
+    val selectedCountryCode: StateFlow<String> = preferences.selectedCountryCode
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), "ZW")
+
+    val tutorialSeen: StateFlow<Boolean> = preferences.tutorialSeen
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), true)
 
     val finFontStyle: StateFlow<FinFontStyle> = preferences.finFontStyle
         .map { FinFontStyle.fromKey(it) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), FinFontStyle.SANS)
 
-    // Fin AI States
     private val _selectedFinRole = MutableStateFlow(FinRole.CEO)
     val selectedFinRole: StateFlow<FinRole> = _selectedFinRole.asStateFlow()
 
@@ -240,8 +361,25 @@ class PocketCeoViewModel(
     init {
         viewModelScope.launch(Dispatchers.IO) {
             repository.syncPendingOfflineRecords(currentUserId)
+            refreshSubscriptionGrantInternal()
         }
     }
+
+    private suspend fun refreshSubscriptionGrantInternal() {
+        val email = extendedProfileFlow.value.email.ifBlank { currentUserEmail }
+        val grant = repository.fetchRemoteSubscriptionGrant(currentUserId, email) ?: return
+        val effective = grant.effectiveTier()
+        val cycle = safeEnumValueOf(grant.billingCycle, BillingCycle.MONTHLY)
+        preferences.applySubscriptionEntitlement(
+            uid = currentUserId,
+            tier = effective,
+            billingCycle = cycle,
+            expiresAtMillis = grant.expiresAtMillis,
+            grantedBy = grant.grantedBy
+        )
+    }
+
+    fun activeAiEngineLabel(): String = aiRepository.activeEngineLabel()
 
     private fun unwrapFirestoreError(error: Throwable, section: String) {
         val firestoreError = generateSequence(error) { it.cause }
@@ -257,8 +395,13 @@ class PocketCeoViewModel(
         txs: List<BusinessTransaction>,
         products: List<InventoryProduct>,
         customers: List<CustomerRecord>,
-        employees: List<EmployeeRecord>
+        employees: List<EmployeeRecord>,
+        activeWallet: WalletAccount?
     ): DashboardKpis {
+        val scopedTxs = if (activeWallet != null) {
+            txs.filter { it.walletId == null || it.walletId == activeWallet.id }
+        } else txs
+
         val now = System.currentTimeMillis()
         val oneDayMs = 86_400_000L
         val weekMs = 7 * oneDayMs
@@ -271,7 +414,7 @@ class PocketCeoViewModel(
         var expenses = 0.0
         var outstanding = 0.0
 
-        txs.forEach { tx ->
+        scopedTxs.forEach { tx ->
             val createdMs = tx.createdAt?.toDate()?.time ?: now
             val age = (now - createdMs).coerceAtLeast(0L)
             when (tx.typeEnum()) {
@@ -298,8 +441,9 @@ class PocketCeoViewModel(
             }
         }
 
+        val openingCap = activeWallet?.openingCapital ?: 0.0
         val netProfit = paidIncome - expenses
-        val cashFlow = netProfit - (outstanding * 0.15)
+        val cashFlow = openingCap + netProfit - (outstanding * 0.15)
         val inventoryValue = products.sumOf { it.costPrice * it.stockQty }
         val lowStockCount = products.count { it.isLowStock() }
         val avgPerf = if (employees.isNotEmpty()) {
@@ -309,7 +453,7 @@ class PocketCeoViewModel(
         val marginBonus = if (paidIncome > 0.0) ((netProfit / paidIncome) * 40.0).toInt().coerceIn(-20, 30) else 0
         val stockPenalty = (lowStockCount * 4).coerceAtMost(20)
         val overduePenalty = if (outstanding > paidIncome && paidIncome > 0) 10 else 0
-        val score = (65 + marginBonus - stockPenalty - overduePenalty).coerceIn(18, 99)
+        val score = if (scopedTxs.isEmpty() && activeWallet == null) 70 else (65 + marginBonus - stockPenalty - overduePenalty).coerceIn(18, 99)
 
         return DashboardKpis(
             revenueToday = todayRev,
@@ -332,13 +476,20 @@ class PocketCeoViewModel(
         val s = workspaceState.value
         val cur = s.profile.currencySymbol
         val k = s.kpis
+        val ws = s.activeWorkspace()
+        val w = s.activeWallet()
         val topProducts = s.products.sortedByDescending { it.sellPrice - it.costPrice }.take(4)
             .joinToString("; ") { "${it.name} (qty ${it.stockQty}, cost $cur${it.costPrice}, sell $cur${it.sellPrice})" }
         val lowStock = s.products.filter { it.isLowStock() }
             .joinToString(", ") { "${it.name} (${it.stockQty} left)" }
+        val walletDesc = if (w != null) {
+            "Active Wallet: ${w.name} (${w.typeEnum().label}, ${w.countryName} ${w.currencyCode}, Opening Cap=$cur${formatNum(w.openingCapital)}, Closing=${w.closingCycleDays}d, Target=$cur${formatNum(w.targetReserve)})"
+        } else "Active Wallet: None created yet"
+
         return """
-            Owner: ${s.extendedProfile.ownerName.ifBlank { "Entrepreneur" }} | Business: ${s.profile.businessName} | Industry: ${s.extendedProfile.industry}
-            Currency: $cur | Tax Rate: ${s.profile.taxRatePercent}% | Monthly Revenue Target: $cur${formatNum(s.extendedProfile.monthlyGoal)}
+            Owner: ${s.extendedProfile.ownerName.ifBlank { "Entrepreneur" }} | Org: ${s.profile.businessName} | Categories: ${s.extendedProfile.industry}
+            Workspace: ${ws?.name ?: "None"} (${ws?.workspaceKind ?: "N/A"}) | $walletDesc
+            Currency: $cur | Tax Rate: ${s.profile.taxRatePercent}% | Monthly Target: $cur${formatNum(s.extendedProfile.monthlyGoal)}
             Revenue Today: $cur${formatNum(k.revenueToday)} | Weekly: $cur${formatNum(k.weeklyRevenue)} | Total Revenue: $cur${formatNum(k.annualRevenue)}
             Expenses: $cur${formatNum(k.totalExpenses)} | Net Profit: $cur${formatNum(k.netProfit)} | Cash Flow: $cur${formatNum(k.cashFlow)}
             Outstanding Invoices: $cur${formatNum(k.outstandingInvoices)} | Inventory Value: $cur${formatNum(k.inventoryValue)}
@@ -346,6 +497,207 @@ class PocketCeoViewModel(
             Top Products: ${topProducts.ifBlank { "None recorded yet" }}
             Low Stock Items: ${lowStock.ifBlank { "None" }}
         """.trimIndent()
+    }
+
+    fun selectWorkspace(workspaceId: String) {
+        viewModelScope.launch {
+            preferences.setActiveWorkspaceId(currentUserId, workspaceId)
+            val firstWallet = workspaceState.value.wallets.firstOrNull { it.workspaceId == workspaceId }
+            if (firstWallet != null) {
+                preferences.setActiveWalletId(currentUserId, firstWallet.id)
+            }
+            _walletDiagnosisPreview.value = null
+        }
+    }
+
+    fun selectWallet(walletId: String) {
+        viewModelScope.launch {
+            preferences.setActiveWalletId(currentUserId, walletId)
+            _walletDiagnosisPreview.value = null
+        }
+    }
+
+    fun createWorkspace(
+        name: String,
+        kind: WorkspaceKind,
+        categories: String,
+        context: Context? = null
+    ) {
+        val current = workspaceState.value
+        val tier = current.effectiveTier()
+        if (current.workspaces.size >= tier.maxWorkspaces) {
+            _statusBanner.value = "${tier.displayName} plan allows max ${tier.maxWorkspaces} workspace(s). Request upgrade from traxxiontech@gmail.com."
+            return
+        }
+        viewModelScope.launch {
+            repository.createWorkspace(
+                currentUserId,
+                WorkspaceRecord(
+                    name = name,
+                    workspaceKind = kind.name,
+                    categories = categories,
+                    maxWallets = 2
+                )
+            ).onSuccess { created ->
+                preferences.setActiveWorkspaceId(currentUserId, created.id)
+                _statusBanner.value = "Workspace '${created.name}' created (supports 2 wallets)."
+                if (context != null && notificationsEnabled.value) {
+                    FinNotificationHelper.showFinNotification(
+                        context,
+                        "Workspace Ready: ${created.name}",
+                        "Add up to 2 real wallets inside ${created.name} with custom currency & 25-30 day closing tracking."
+                    )
+                }
+            }.onFailure { err ->
+                _statusBanner.value = err.localizedMessage ?: "Failed to create workspace"
+            }
+        }
+    }
+
+    fun createWallet(wallet: WalletAccount, context: Context? = null) {
+        val current = workspaceState.value
+        val targetWs = current.workspaces.firstOrNull { it.id == wallet.workspaceId }
+        val countInWs = current.wallets.count { it.workspaceId == wallet.workspaceId }
+        if (targetWs != null && countInWs >= targetWs.maxWallets) {
+            _statusBanner.value = "Workspace '${targetWs.name}' already holds ${targetWs.maxWallets} wallets."
+            return
+        }
+        viewModelScope.launch {
+            repository.createWallet(currentUserId, wallet)
+                .onSuccess { created ->
+                    preferences.setActiveWalletId(currentUserId, created.id)
+                    _statusBanner.value = "Wallet '${created.name}' (${created.currencyCode}) generated!"
+
+                    // Generate initial Week 1 AI To-Do List from wallet stats
+                    _isGeneratingTodos.value = true
+                    val todos = aiRepository.generateWeeklyWalletTodos(
+                        wallet = created,
+                        transactions = workspaceState.value.transactions,
+                        weekNumber = 1
+                    )
+                    repository.addWalletTodos(currentUserId, todos)
+                    _isGeneratingTodos.value = false
+
+                    repository.addAlert(
+                        currentUserId,
+                        BusinessAlert(
+                            title = "Wallet Created: ${created.name}",
+                            message = "Opened with ${created.currencySymbol}${formatNum(created.openingCapital)} capital · ${created.closingCycleDays}-day closing tracker & ${todos.size} Week-1 Fin AI tasks.",
+                            alertType = AlertType.FIN_INSIGHT.name,
+                            readFlag = false
+                        )
+                    )
+                    if (context != null && notificationsEnabled.value) {
+                        FinNotificationHelper.showFinNotification(
+                            context,
+                            "Wallet Generated: ${created.name}",
+                            "Tracking ${created.closingCycleDays}-day results in ${created.currencyCode} + ${todos.size} weekly AI tasks.",
+                            id = created.id.hashCode()
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _statusBanner.value = err.localizedMessage ?: "Could not create wallet"
+                }
+        }
+    }
+
+    fun generateWeeklyTodosForActiveWallet(context: Context? = null) {
+        val wallet = workspaceState.value.activeWallet() ?: return
+        val existingMaxWeek = workspaceState.value.walletTodos
+            .filter { it.walletId == wallet.id }
+            .maxOfOrNull { it.weekNumber } ?: 0
+        val nextWeek = existingMaxWeek + 1
+
+        _isGeneratingTodos.value = true
+        viewModelScope.launch {
+            try {
+                val items = aiRepository.generateWeeklyWalletTodos(
+                    wallet = wallet,
+                    transactions = workspaceState.value.transactions,
+                    weekNumber = nextWeek
+                )
+                repository.addWalletTodos(currentUserId, items)
+                _statusBanner.value = "Fin created ${items.size} tasks for Week $nextWeek (${wallet.name})."
+                if (context != null && notificationsEnabled.value) {
+                    FinNotificationHelper.showFinNotification(
+                        context,
+                        "Fin Week $nextWeek Action List",
+                        "${items.size} new financial actions ready for ${wallet.name}.",
+                        id = 3100 + nextWeek
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _statusBanner.value = e.localizedMessage ?: "Failed to generate weekly checklist"
+            } finally {
+                _isGeneratingTodos.value = false
+            }
+        }
+    }
+
+    fun updateTodoStatus(todoId: String, status: TodoStatus, context: Context? = null) {
+        viewModelScope.launch {
+            repository.updateWalletTodoStatus(currentUserId, todoId, status)
+                .onSuccess {
+                    _statusBanner.value = "Task marked ${status.name}"
+                    if (context != null && notificationsEnabled.value && status != TodoStatus.PENDING) {
+                        val title = if (status == TodoStatus.SUCCESS) "Goal Completed" else "Task Needs Attention"
+                        FinNotificationHelper.showFinNotification(
+                            context,
+                            title,
+                            "Weekly checklist item updated to ${status.name}.",
+                            id = todoId.hashCode()
+                        )
+                    }
+                }
+        }
+    }
+
+    fun diagnoseActiveWalletWithAi(context: Context? = null) {
+        val wallet = workspaceState.value.activeWallet() ?: return
+        _isDiagnosingWallet.value = true
+        viewModelScope.launch {
+            try {
+                val report = aiRepository.diagnoseWalletPerformanceWithAi(
+                    wallet = wallet,
+                    transactions = workspaceState.value.transactions
+                )
+                _walletDiagnosisPreview.value = report
+                if (context != null && notificationsEnabled.value) {
+                    FinNotificationHelper.showFinNotification(
+                        context,
+                        "Fin Diagnosis Ready: ${wallet.name}",
+                        "Tap Home to review closing-cycle growth vs. cost fixes."
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _statusBanner.value = e.localizedMessage ?: "Diagnosis failed"
+            } finally {
+                _isDiagnosingWallet.value = false
+            }
+        }
+    }
+
+    fun draftLedgerEntryWithAi(
+        prompt: String,
+        onResult: (AiDraftedLedgerEntry) -> Unit
+    ) {
+        val wallet = workspaceState.value.activeWallet()
+        val curCode = wallet?.currencyCode ?: "USD"
+        val curSym = wallet?.currencySymbol ?: workspaceState.value.profile.currencySymbol
+        _isDraftingLedger.value = true
+        viewModelScope.launch {
+            try {
+                val drafted = aiRepository.draftLedgerEntryWithAi(prompt, curCode, curSym)
+                onResult(drafted)
+            } finally {
+                _isDraftingLedger.value = false
+            }
+        }
     }
 
     fun selectFinRole(role: FinRole) {
@@ -383,6 +735,21 @@ class PocketCeoViewModel(
     fun askFin(question: String) {
         val trimmed = question.trim()
         if (trimmed.isBlank() || _isAiStreaming.value) return
+
+        val state = workspaceState.value
+        val tier = state.effectiveTier()
+        val quota = state.usageQuota
+        if (!tier.isUnlimitedAi()) {
+            if (quota.aiChatsToday >= tier.maxAiDailyChats) {
+                _aiChatError.value = "Daily Fin AI limit reached (${quota.aiChatsToday}/${tier.maxAiDailyChats} on ${tier.displayName} plan). Contact traxxiontech@gmail.com to upgrade."
+                return
+            }
+            if (quota.aiChatsMonth >= tier.maxAiMonthlyChats) {
+                _aiChatError.value = "Monthly Fin AI limit reached (${quota.aiChatsMonth}/${tier.maxAiMonthlyChats} on ${tier.displayName} plan). Contact traxxiontech@gmail.com to upgrade."
+                return
+            }
+        }
+
         _aiChatError.value = null
         _isAiStreaming.value = true
         _streamingReply.value = ""
@@ -409,6 +776,7 @@ class PocketCeoViewModel(
                     _streamingReply.value = partial
                 }
                 if (finalReply.isNotBlank()) {
+                    preferences.recordAiChatUsage(currentUserId)
                     chatHistory.add(content("user") { text(trimmed) })
                     chatHistory.add(content("model") { text(finalReply) })
                     _chatMessages.update {
@@ -473,7 +841,7 @@ class PocketCeoViewModel(
         _receiptScanState.value = ReceiptScanUiState.Idle
     }
 
-    fun completeProfileSetup(profile: ExtendedAccountProfile, loadStarterTemplate: Boolean) {
+    fun completeProfileSetup(profile: ExtendedAccountProfile) {
         if (_isSavingProfile.value) return
         _isSavingProfile.value = true
         viewModelScope.launch {
@@ -484,7 +852,10 @@ class PocketCeoViewModel(
                     businessName = profile.businessName,
                     currencySymbol = profile.currencySymbol,
                     taxRatePercent = profile.taxRatePercent,
-                    tier = profile.subscriptionTier
+                    ownerName = profile.ownerName,
+                    email = profile.email,
+                    photoUrl = profile.photoUrl,
+                    businessCategories = profile.industry
                 )
                 supabaseMirror.upsertProfile(
                     userId = currentUserId,
@@ -494,15 +865,12 @@ class PocketCeoViewModel(
                     currencySymbol = profile.currencySymbol,
                     taxRatePercent = profile.taxRatePercent,
                     monthlyGoal = profile.monthlyGoal,
-                    subscriptionTier = profile.subscriptionTier.name,
+                    subscriptionTier = profile.effectiveTier().name,
                     email = profile.email,
                     bearerToken = supabaseBearerTokenProvider()
                 )
-                if (loadStarterTemplate) {
-                    repository.seedStarterWorkspace(currentUserId)
-                    preferences.setOnboardingSeen(true)
-                }
-                _statusBanner.value = "Welcome ${profile.ownerName}! Workspace configured."
+                refreshSubscriptionGrantInternal()
+                _statusBanner.value = "Welcome ${profile.ownerName}! Create your Workspace and Wallet to begin."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -523,10 +891,12 @@ class PocketCeoViewModel(
         notes: String? = null,
         context: Context? = null
     ) {
+        val activeWallet = workspaceState.value.activeWallet()
         viewModelScope.launch {
             val res = repository.addTransaction(
                 currentUserId,
                 BusinessTransaction(
+                    walletId = activeWallet?.id,
                     title = title,
                     txType = type.name,
                     category = category,
@@ -537,12 +907,15 @@ class PocketCeoViewModel(
                 )
             )
             res.onSuccess {
-                _statusBanner.value = "Saved ${type.name.lowercase()} ($title)"
-                if (status == TxStatus.OVERDUE && context != null && notificationsEnabled.value) {
+                val cur = activeWallet?.currencySymbol ?: workspaceState.value.profile.currencySymbol
+                _statusBanner.value = "Saved ${type.name.lowercase()} ($title · $cur${formatNum(amount)})"
+                if (context != null && notificationsEnabled.value) {
+                    val notifTitle = if (status == TxStatus.OVERDUE) "Overdue Invoice Alert" else "Ledger Entry Recorded"
                     FinNotificationHelper.showFinNotification(
                         context,
-                        "Overdue Invoice Alert",
-                        "$title for $amount needs follow-up."
+                        notifTitle,
+                        "$title (${type.name}) · $cur${formatNum(amount)}${activeWallet?.let { " in ${it.name}" }.orEmpty()}",
+                        id = (System.currentTimeMillis() % 100_000).toInt()
                     )
                 }
             }.onFailure { err ->
@@ -604,6 +977,7 @@ class PocketCeoViewModel(
             _statusBanner.value = "Insufficient stock for ${product.name}"
             return
         }
+        val activeWallet = workspaceState.value.activeWallet()
         viewModelScope.launch {
             val newQty = product.stockQty - qty
             val total = product.sellPrice * qty
@@ -611,6 +985,7 @@ class PocketCeoViewModel(
             repository.addTransaction(
                 currentUserId,
                 BusinessTransaction(
+                    walletId = activeWallet?.id,
                     title = "POS Sale: ${product.name} x$qty",
                     txType = TxType.INCOME.name,
                     category = "Point of Sale",
@@ -634,7 +1009,8 @@ class PocketCeoViewModel(
                     FinNotificationHelper.showFinNotification(context, "Fin Low Stock Alert", msg)
                 }
             }
-            _statusBanner.value = "POS sale recorded (${workspaceState.value.profile.currencySymbol}${formatNum(total)})"
+            val cur = activeWallet?.currencySymbol ?: workspaceState.value.profile.currencySymbol
+            _statusBanner.value = "POS sale recorded ($cur${formatNum(total)})"
         }
     }
 
@@ -683,22 +1059,45 @@ class PocketCeoViewModel(
         }
     }
 
+    fun canExportAndConsume(formatName: String, context: Context): Boolean {
+        val state = workspaceState.value
+        val tier = state.effectiveTier()
+        val used = state.usageQuota.docExportsMonth
+        if (tier.maxMonthlyDocExports != Int.MAX_VALUE && used >= tier.maxMonthlyDocExports) {
+            _statusBanner.value = "Monthly document export limit reached ($used/${tier.maxMonthlyDocExports} on ${tier.displayName}). Upgrade via traxxiontech@gmail.com."
+            return false
+        }
+        viewModelScope.launch {
+            preferences.recordDocExportUsage(currentUserId)
+            if (notificationsEnabled.value) {
+                FinNotificationHelper.showFinNotification(
+                    context,
+                    "Document Exported ($formatName)",
+                    "Export #${used + 1} this month for ${state.profile.businessName}."
+                )
+            }
+        }
+        return true
+    }
+
     fun triggerFinBriefingNotification(context: Context) {
         val k = workspaceState.value.kpis
-        val cur = workspaceState.value.profile.currencySymbol
-        val msg = "Health ${k.healthScore}/100 | Profit $cur${formatNum(k.netProfit)} | Low stock: ${k.lowStockCount} items."
-        FinNotificationHelper.showFinNotification(context, "Fin Daily Business Pulse", msg, id = 2002)
+        val wallet = workspaceState.value.activeWallet()
+        val cur = wallet?.currencySymbol ?: workspaceState.value.profile.currencySymbol
+        val walletLabel = wallet?.let { "${it.name} (${it.closingCycleDays}d)" } ?: "Workspace"
+        val msg = "$walletLabel · Health ${k.healthScore}/100 | Profit $cur${formatNum(k.netProfit)} | Low stock: ${k.lowStockCount}"
+        FinNotificationHelper.showFinNotification(context, "Fin Real-Time Wallet Pulse", msg, id = 2002)
         viewModelScope.launch {
             repository.addAlert(
                 currentUserId,
                 BusinessAlert(
-                    title = "Fin Market & Pulse Update",
+                    title = "Fin Market & Wallet Pulse",
                     message = msg,
                     alertType = AlertType.FIN_INSIGHT.name,
                     readFlag = false
                 )
             )
-            _statusBanner.value = "Fin sent a local business notification"
+            _statusBanner.value = "Real-time wallet notification sent"
         }
     }
 
@@ -708,8 +1107,7 @@ class PocketCeoViewModel(
         industry: String,
         currency: String,
         taxRate: Double,
-        monthlyGoal: Double,
-        tier: SubscriptionTier
+        monthlyGoal: Double
     ) {
         viewModelScope.launch {
             val currentExt = workspaceState.value.extendedProfile
@@ -719,11 +1117,19 @@ class PocketCeoViewModel(
                 industry = industry.trim().ifBlank { currentExt.industry },
                 currencySymbol = currency.trim().ifBlank { "$" },
                 taxRatePercent = taxRate.coerceIn(0.0, 100.0),
-                monthlyGoal = monthlyGoal.coerceAtLeast(100.0),
-                subscriptionTier = tier
+                monthlyGoal = monthlyGoal.coerceAtLeast(100.0)
             )
             preferences.saveExtendedProfile(currentUserId, updatedExt, markSetupDone = true)
-            repository.ensureProfile(currentUserId, updatedExt.businessName, updatedExt.currencySymbol, updatedExt.taxRatePercent, tier)
+            repository.ensureProfile(
+                userId = currentUserId,
+                businessName = updatedExt.businessName,
+                currencySymbol = updatedExt.currencySymbol,
+                taxRatePercent = updatedExt.taxRatePercent,
+                ownerName = updatedExt.ownerName,
+                email = updatedExt.email,
+                photoUrl = updatedExt.photoUrl,
+                businessCategories = updatedExt.industry
+            )
                 .onSuccess { _statusBanner.value = "Workspace profile saved" }
                 .onFailure { _statusBanner.value = it.localizedMessage ?: "Saved locally" }
             supabaseMirror.upsertProfile(
@@ -734,37 +1140,21 @@ class PocketCeoViewModel(
                 currencySymbol = updatedExt.currencySymbol,
                 taxRatePercent = updatedExt.taxRatePercent,
                 monthlyGoal = updatedExt.monthlyGoal,
-                subscriptionTier = updatedExt.subscriptionTier.name,
+                subscriptionTier = updatedExt.effectiveTier().name,
                 email = updatedExt.email,
                 bearerToken = supabaseBearerTokenProvider()
             )
         }
     }
 
-    fun loadStarterWorkspace() {
-        viewModelScope.launch {
-            repository.seedStarterWorkspace(currentUserId)
-                .onSuccess {
-                    preferences.setOnboardingSeen(true)
-                    _statusBanner.value = "Starter business workspace loaded"
-                }
-                .onFailure {
-                    _statusBanner.value = it.localizedMessage ?: "Failed to load starter workspace"
-                }
-        }
-    }
-
-    fun dismissOnboarding() {
-        viewModelScope.launch { preferences.setOnboardingSeen(true) }
-    }
-
     fun syncNow() {
         viewModelScope.launch {
             val res = repository.syncPendingOfflineRecords(currentUserId)
+            refreshSubscriptionGrantInternal()
             val supa = supabaseMirror.checkHealth()
             res.onSuccess { count ->
                 val supaNote = supa.getOrNull()?.let { " | $it" } ?: ""
-                _statusBanner.value = "Synced $count pending local items$supaNote"
+                _statusBanner.value = "Synced $count local items & checked subscription$supaNote"
             }.onFailure {
                 _statusBanner.value = "Offline mode: changes safely cached locally"
             }
@@ -781,6 +1171,16 @@ class PocketCeoViewModel(
 
     fun setNotificationsEnabled(enabled: Boolean) {
         viewModelScope.launch { preferences.setNotificationsEnabled(enabled) }
+    }
+
+    fun setLanguageAndCountry(languageCode: String, countryCode: String) {
+        viewModelScope.launch {
+            preferences.setLanguageAndCountry(languageCode, countryCode, markFirstLaunchDone = true)
+        }
+    }
+
+    fun markTutorialSeen(seen: Boolean) {
+        viewModelScope.launch { preferences.setTutorialSeen(seen) }
     }
 
     fun clearStatusBanner() {

@@ -75,7 +75,8 @@ class ExampleUnitTest {
         assertEquals("My Business", map["businessName"])
         assertEquals("$", map["currencySymbol"])
         assertEquals(100.0, map["taxRatePercent"])
-        assertEquals("PRO", map["subscriptionTier"])
+        assertEquals("FREE", map["subscriptionTier"])
+        assertEquals("PRO", profile.toCreateMap(allowTier = SubscriptionTier.PRO)["subscriptionTier"])
     }
 
     @Test

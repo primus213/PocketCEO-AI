@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,19 +23,23 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
-import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Fingerprint
+import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.WorkspacePremium
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,16 +62,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import com.example.data.model.SUPER_ADMIN_EMAIL
 import com.example.data.model.SubscriptionTier
 import com.example.data.model.TxType
 import com.example.security.BiometricLockHelper
 import com.example.security.CsvExportHelper
-import com.example.ui.components.DebugErrorLogDialog
 import com.example.ui.components.GlassCard
 import com.example.ui.components.ZimbabweVectorEmblem
 import com.example.ui.theme.ThemePreference
 import com.example.ui.viewmodel.PocketCeoViewModel.Companion.formatNum
 import com.example.ui.viewmodel.WorkspaceUiState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ReportsAndSettingsScreen(
@@ -74,17 +82,21 @@ fun ReportsAndSettingsScreen(
     themePreference: ThemePreference,
     biometricEnabled: Boolean,
     notificationsEnabled: Boolean,
+    selectedLanguageCode: String,
+    selectedCountryCode: String,
     onSelectTheme: (ThemePreference) -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
+    onOpenLanguagePicker: () -> Unit,
+    onOpenTutorial: () -> Unit,
+    onCheckExportQuota: (String) -> Boolean,
     onUpdateProfile: (
         ownerName: String,
         businessName: String,
         industry: String,
         currency: String,
         taxRate: Double,
-        monthlyGoal: Double,
-        tier: SubscriptionTier
+        monthlyGoal: Double
     ) -> Unit,
     onSyncNow: () -> Unit,
     onSignOut: () -> Unit
@@ -93,6 +105,8 @@ fun ReportsAndSettingsScreen(
     val cur = state.profile.currencySymbol
     val k = state.kpis
     val ext = state.extendedProfile
+    val activeTier = state.effectiveTier()
+    val quota = state.usageQuota
     val estimatedTax = (k.netProfit.coerceAtLeast(0.0) * (state.profile.taxRatePercent / 100.0))
 
     var ownerName by remember(ext.ownerName) { mutableStateOf(ext.ownerName) }
@@ -101,9 +115,7 @@ fun ReportsAndSettingsScreen(
     var currency by remember(state.profile.currencySymbol) { mutableStateOf(state.profile.currencySymbol) }
     var taxRate by remember(state.profile.taxRatePercent) { mutableStateOf(state.profile.taxRatePercent.toString()) }
     var monthlyGoal by remember(ext.monthlyGoal) { mutableStateOf(ext.monthlyGoal.toInt().toString()) }
-    var selectedTier by remember(state.profile.subscriptionTier) { mutableStateOf(state.profile.tierEnum()) }
     var showPrivacyDialog by remember { mutableStateOf(false) }
-    var showDebugLogsDialog by remember { mutableStateOf(false) }
 
     if (showPrivacyDialog) {
         BackHandler { showPrivacyDialog = false }
@@ -132,20 +144,35 @@ fun ReportsAndSettingsScreen(
     ) {
         item {
             Text(
-                text = "Reports, Security & Hub",
+                text = "Reports, Plans & Settings",
                 style = MaterialTheme.typography.headlineMedium,
                 fontWeight = FontWeight.Bold
             )
         }
 
-        // Financial & Tax Report Card
+        // Financial & Tax Report Card (with Monthly Export Quota Enforcement)
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Text("Financial & Tax Summary", style = MaterialTheme.typography.titleMedium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Financial & Tax Summary", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            text = if (activeTier.maxMonthlyDocExports == Int.MAX_VALUE) {
+                                "${quota.docExportsMonth} exports (50+)"
+                            } else {
+                                "${quota.docExportsMonth}/${activeTier.maxMonthlyDocExports} exports/mo"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     ReportLine("Gross Revenue", "$cur${formatNum(k.annualRevenue)}")
                     ReportLine("Operating Expenses", "$cur${formatNum(k.totalExpenses)}")
                     ReportLine("Net Profit", "$cur${formatNum(k.netProfit)}")
@@ -167,13 +194,15 @@ fun ReportsAndSettingsScreen(
                     ) {
                         Button(
                             onClick = {
-                                CsvExportHelper.shareTransactionsPdf(
-                                    context,
-                                    state.profile.businessName,
-                                    cur,
-                                    state.profile.taxRatePercent,
-                                    state.transactions
-                                )
+                                if (onCheckExportQuota("PDF")) {
+                                    CsvExportHelper.shareTransactionsPdf(
+                                        context,
+                                        state.profile.businessName,
+                                        cur,
+                                        state.profile.taxRatePercent,
+                                        state.transactions
+                                    )
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -183,11 +212,13 @@ fun ReportsAndSettingsScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                CsvExportHelper.shareTransactionsExcel(
-                                    context,
-                                    state.profile.businessName,
-                                    state.transactions
-                                )
+                                if (onCheckExportQuota("Excel")) {
+                                    CsvExportHelper.shareTransactionsExcel(
+                                        context,
+                                        state.profile.businessName,
+                                        state.transactions
+                                    )
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -197,11 +228,13 @@ fun ReportsAndSettingsScreen(
                         }
                         OutlinedButton(
                             onClick = {
-                                CsvExportHelper.shareTransactionsCsv(
-                                    context,
-                                    state.profile.businessName,
-                                    state.transactions
-                                )
+                                if (onCheckExportQuota("CSV")) {
+                                    CsvExportHelper.shareTransactionsCsv(
+                                        context,
+                                        state.profile.businessName,
+                                        state.transactions
+                                    )
+                                }
                             },
                             modifier = Modifier
                                 .weight(1f)
@@ -214,14 +247,123 @@ fun ReportsAndSettingsScreen(
             }
         }
 
-        // Security, Theme & Sync Card
+        // Subscription Plans & Admin-Granted Entitlement Card
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.WorkspacePremium, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Column {
+                            Text(
+                                text = "Current Plan: ${activeTier.displayName}",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold
+                            )
+                            val expiryText = if (activeTier == SubscriptionTier.FREE) {
+                                "Free starter entitlement · Expired plans depreciate automatically to Free"
+                            } else if (ext.subscriptionExpiresAtMillis > 0L) {
+                                val dateStr = SimpleDateFormat("dd MMM yyyy", Locale.US).format(Date(ext.subscriptionExpiresAtMillis))
+                                "${ext.billingCycle.label} · Valid until $dateStr (granted by ${ext.grantedByAdminEmail.ifBlank { SUPER_ADMIN_EMAIL }})"
+                            } else {
+                                "Active (${ext.billingCycle.label})"
+                            }
+                            Text(
+                                text = expiryText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    ReportLine(
+                        "Workspaces",
+                        "${state.workspaces.size} / ${if (activeTier.maxWorkspaces == Int.MAX_VALUE) "Unlimited" else activeTier.maxWorkspaces}"
+                    )
+                    ReportLine(
+                        "AI Daily Chats",
+                        "${quota.aiChatsToday} / ${if (activeTier.isUnlimitedAi()) "Unlimited" else activeTier.maxAiDailyChats}"
+                    )
+                    ReportLine(
+                        "AI Monthly Chats",
+                        "${quota.aiChatsMonth} / ${if (activeTier.isUnlimitedAi()) "Unlimited" else activeTier.maxAiMonthlyChats}"
+                    )
+                    ReportLine(
+                        "Doc Exports (Month)",
+                        "${quota.docExportsMonth} / ${if (activeTier.maxMonthlyDocExports == Int.MAX_VALUE) "50+" else activeTier.maxMonthlyDocExports}"
+                    )
+
+                    HorizontalDivider()
+                    Text("Available Subscription Plans (1 Month or 1 Year)", style = MaterialTheme.typography.labelLarge)
+                    SubscriptionTier.entries.forEach { tier ->
+                        val isCurrent = tier == activeTier
+                        Card(
+                            shape = RoundedCornerShape(12.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                else MaterialTheme.colorScheme.surface.copy(alpha = 0.7f)
+                            ),
+                            border = BorderStroke(
+                                1.dp,
+                                if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(10.dp)) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = tier.displayName + if (isCurrent) " (Active)" else "",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    val priceLabel = when (tier) {
+                                        SubscriptionTier.FREE -> "$0"
+                                        SubscriptionTier.STANDARD -> "$5/mo · $58/yr (Save 2%)"
+                                        SubscriptionTier.PRO -> "$15/mo · $180/yr"
+                                        SubscriptionTier.PREMIUM -> "$25/mo · $300/yr"
+                                        SubscriptionTier.ENTERPRISE -> "Custom Pricing"
+                                    }
+                                    Text(
+                                        text = priceLabel,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Text(
+                                    text = tier.summaryText,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+
+                    Text(
+                        text = "Upgrades are verified and activated solely by administrator $SUPER_ADMIN_EMAIL via the PocketCEO Web Portal. Tap Sync below after an upgrade is granted.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
+        // Security, Language, Tutorial & Theme Card
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Text("Security, Notifications & Theme", style = MaterialTheme.typography.titleMedium)
+                    Text("Security, Language & Preferences", style = MaterialTheme.typography.titleMedium)
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -268,9 +410,9 @@ fun ReportsAndSettingsScreen(
                         ) {
                             Icon(Icons.Rounded.Notifications, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
                             Column {
-                                Text("Fin Local Notifications", style = MaterialTheme.typography.titleSmall)
+                                Text("Real-Time Push Notifications", style = MaterialTheme.typography.titleSmall)
                                 Text(
-                                    text = "Low stock, overdue invoices, and pulse updates",
+                                    text = "Wallet closing updates, new ledger records, to-dos & low stock",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -287,6 +429,28 @@ fun ReportsAndSettingsScreen(
                             },
                             modifier = Modifier.testTag("notifications_switch")
                         )
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenLanguagePicker,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_language_button")
+                    ) {
+                        Icon(Icons.Rounded.Language, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("App Language & Country ($selectedLanguageCode · $selectedCountryCode)")
+                    }
+
+                    OutlinedButton(
+                        onClick = onOpenTutorial,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_tutorial_button")
+                    ) {
+                        Icon(Icons.Rounded.HelpOutline, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Open Interactive App Tutorial Cards")
                     }
 
                     Text("Appearance", style = MaterialTheme.typography.labelLarge)
@@ -309,7 +473,7 @@ fun ReportsAndSettingsScreen(
                     ) {
                         Icon(Icons.Rounded.CloudSync, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Sync Offline Queue & Cloud Status")
+                        Text("Sync Cloud, Offline Queue & Subscription")
                     }
 
                     OutlinedButton(
@@ -320,34 +484,23 @@ fun ReportsAndSettingsScreen(
                     ) {
                         Icon(Icons.Rounded.Security, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Privacy Policy & Data Controls")
-                    }
-
-                    OutlinedButton(
-                        onClick = { showDebugLogsDialog = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("debug_logs_button")
-                    ) {
-                        Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("View Error Logs & Debug Symbols")
+                        Text("Terms, Privacy Policy & Data Controls")
                     }
                 }
             }
         }
 
-        // Account Profile, Workspace & Subscription Plans
+        // Account Profile Card (No fake self-upgrade tier chips)
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Text("Founder Profile, Business & Plan", style = MaterialTheme.typography.titleMedium)
+                    Text("Founder & Organization Profile", style = MaterialTheme.typography.titleMedium)
                     if (ext.email.isNotBlank()) {
                         Text(
-                            text = "Account: ${ext.email}",
+                            text = "Synced Email: ${ext.email}",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -362,14 +515,14 @@ fun ReportsAndSettingsScreen(
                     OutlinedTextField(
                         value = businessName,
                         onValueChange = { businessName = it },
-                        label = { Text("Business Name") },
+                        label = { Text("Business / Organization Name") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = industry,
                         onValueChange = { industry = it },
-                        label = { Text("Industry Sector") },
+                        label = { Text("Categories / Sectors") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -377,7 +530,7 @@ fun ReportsAndSettingsScreen(
                         OutlinedTextField(
                             value = currency,
                             onValueChange = { currency = it.take(5) },
-                            label = { Text("Currency") },
+                            label = { Text("Default Currency") },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -399,26 +552,6 @@ fun ReportsAndSettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    Text("Subscription Tier", style = MaterialTheme.typography.labelLarge)
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(SubscriptionTier.entries) { tier ->
-                            FilterChip(
-                                selected = selectedTier == tier,
-                                onClick = { selectedTier = tier },
-                                label = { Text(tier.name) }
-                            )
-                        }
-                    }
-                    Text(
-                        text = when (selectedTier) {
-                            SubscriptionTier.FREE -> "Free: Basic bookkeeping, expense tracking, Fin starter usage"
-                            SubscriptionTier.PRO -> "Pro: Unlimited Fin AI, forecasting, multi-device sync"
-                            SubscriptionTier.BUSINESS -> "Business: Teams, inventory, payroll, CRM, advanced analytics"
-                            SubscriptionTier.ENTERPRISE -> "Enterprise: Unlimited users, white-label options, API access"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
                     Button(
                         onClick = {
                             onUpdateProfile(
@@ -427,19 +560,18 @@ fun ReportsAndSettingsScreen(
                                 industry,
                                 currency.ifBlank { "$" },
                                 taxRate.toDoubleOrNull() ?: 15.0,
-                                monthlyGoal.toDoubleOrNull() ?: 10_000.0,
-                                selectedTier
+                                monthlyGoal.toDoubleOrNull() ?: 10_000.0
                             )
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Save Profile & Workspace Settings")
+                        Text("Save Profile Settings")
                     }
                 }
             }
         }
 
-        // Contact & Support + Traxxion Tech Attribution
+        // Contact & Support
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 Column(
@@ -455,8 +587,8 @@ fun ReportsAndSettingsScreen(
                     ContactRow(Icons.Rounded.Language, "traxxiontech.com") {
                         context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://traxxiontech.com")))
                     }
-                    ContactRow(Icons.Rounded.Email, "ceo@stinger.co.zw · traxxiontech@gmail.com") {
-                        context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:traxxiontech@gmail.com")))
+                    ContactRow(Icons.Rounded.Email, "ceo@stinger.co.zw · $SUPER_ADMIN_EMAIL") {
+                        context.startActivity(Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:$SUPER_ADMIN_EMAIL")))
                     }
                     ContactRow(Icons.Rounded.Phone, "WhatsApp +263 71 685 7999 · Call +263 78 007 8177") {
                         context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:+263780078177")))
@@ -502,7 +634,7 @@ fun ReportsAndSettingsScreen(
     if (showPrivacyDialog) {
         AlertDialog(
             onDismissRequest = { showPrivacyDialog = false },
-            title = { Text("Privacy Policy & Data Controls") },
+            title = { Text("Strict Terms, Privacy & Guidelines") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -510,9 +642,9 @@ fun ReportsAndSettingsScreen(
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        text = "• Data Portability: Export full records anytime via PDF, Excel, or CSV.\n" +
-                            "• AI Processing: Prompts sent to Fin use secure execution without third-party ad tracking.\n" +
-                            "• Account & Deletion Requests: Contact traxxiontech@gmail.com or visit traxxiontech.com.",
+                        text = "• Subscription Expiration: Upgrades granted by $SUPER_ADMIN_EMAIL expire after 1 month or 1 year and depreciate automatically back to Free.\n" +
+                            "• Data Portability: Export full records anytime via PDF, Excel, or CSV.\n" +
+                            "• Account & Deletion Requests: Contact $SUPER_ADMIN_EMAIL or visit traxxiontech.com.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -534,10 +666,6 @@ fun ReportsAndSettingsScreen(
                 }
             }
         )
-    }
-
-    if (showDebugLogsDialog) {
-        DebugErrorLogDialog(onDismiss = { showDebugLogsDialog = false })
     }
 }
 

@@ -12,6 +12,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -29,7 +31,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountCircle
-import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Business
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Lock
@@ -47,12 +49,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,9 +86,10 @@ import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
 import com.example.data.remote.SupabaseAuthResult
 import com.example.data.remote.SupabaseAuthService
+import com.example.data.remote.SupabaseMirrorClient
 import com.example.security.CrashDiagnosticLogger
 import com.example.security.safeFirebaseAuth
-import com.example.ui.components.DebugErrorLogDialog
+import com.example.security.safeFirebaseFirestore
 import com.example.ui.components.FinGlyphKind
 import com.example.ui.components.FinGummyGlyphBadge
 import com.example.ui.components.ZimbabweVectorEmblem
@@ -95,7 +97,10 @@ import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.firestore.FieldValue
+import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -122,6 +127,59 @@ private fun resolveDefaultWebClientId(context: Context): String? {
         ?.takeIf { it.isNotBlank() }
 }
 
+private suspend fun syncGoogleUserDetails(
+    context: Context,
+    firebaseUser: FirebaseUser?,
+    credential: GoogleIdTokenCredential? = null
+) {
+    val user = firebaseUser ?: return
+    val uid = user.uid
+    val email = user.email.orEmpty().ifBlank { credential?.id.orEmpty() }
+    val displayName = user.displayName.orEmpty().ifBlank {
+        credential?.displayName.orEmpty().ifBlank { email.substringBefore("@") }
+    }
+    val photoUrl = user.photoUrl?.toString().orEmpty().ifBlank {
+        credential?.profilePictureUri?.toString().orEmpty()
+    }
+
+    val prefs = PreferencesManager(context.applicationContext)
+    prefs.saveGoogleAccountDetails(uid, email, displayName, photoUrl)
+
+    // Sync Google auth profile to Firestore & Supabase mirror
+    runCatching {
+        val db = safeFirebaseFirestore(
+            context.applicationContext,
+            context.applicationContext.getString(R.string.firestore_database_id)
+        )
+        if (db != null) {
+            val payload = hashMapOf<String, Any>(
+                "userId" to uid,
+                "email" to email.trim().lowercase(),
+                "ownerName" to displayName.trim().take(100),
+                "photoUrl" to photoUrl.trim().take(500),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            db.collection("users").document(uid).set(payload, SetOptions.merge()).await()
+        }
+    }.onFailure {
+        Log.w("GoogleSync", "Firestore auth details sync paused: ${it.message}")
+    }
+
+    runCatching {
+        SupabaseMirrorClient().upsertProfile(
+            userId = uid,
+            ownerName = displayName,
+            businessName = "My Business",
+            industry = "Retail & Commerce",
+            currencySymbol = "$",
+            taxRatePercent = 15.0,
+            monthlyGoal = 10_000.0,
+            subscriptionTier = "FREE",
+            email = email
+        )
+    }
+}
+
 fun attemptAutoSignIn(
     context: Context,
     credentialManager: CredentialManager,
@@ -134,8 +192,12 @@ fun attemptAutoSignIn(
         onUnauthenticated()
         return
     }
-    if (auth.currentUser != null) {
-        onAuthSuccess()
+    val existingUser = auth.currentUser
+    if (existingUser != null) {
+        scope.launch {
+            syncGoogleUserDetails(context, existingUser)
+            onAuthSuccess()
+        }
         return
     }
     val activity = context.findActivity()
@@ -156,8 +218,9 @@ fun attemptAutoSignIn(
         try {
             val cred = credentialManager.getCredential(activity, request).credential
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
+                val result = auth.signInWithCredential(GoogleAuthProvider.getCredential(googleCred.idToken, null)).await()
+                syncGoogleUserDetails(context, result.user ?: auth.currentUser, googleCred)
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
@@ -225,9 +288,10 @@ fun onGoogleSignInClicked(
             }
 
             if (primaryCred is CustomCredential && primaryCred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
-                val token = GoogleIdTokenCredential.createFrom(primaryCred.data).idToken
-                auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
-                CrashDiagnosticLogger.recordInfo("GoogleAuth", "Google Sign-In succeeded.")
+                val googleCred = GoogleIdTokenCredential.createFrom(primaryCred.data)
+                val result = auth.signInWithCredential(GoogleAuthProvider.getCredential(googleCred.idToken, null)).await()
+                syncGoogleUserDetails(context, result.user ?: auth.currentUser, googleCred)
+                CrashDiagnosticLogger.recordInfo("GoogleAuth", "Google Sign-In succeeded & synced details.")
                 onAuthSuccess()
             } else {
                 onAuthError("Unexpected credential type received from Google Sign-In.")
@@ -280,6 +344,18 @@ private enum class EmailAuthMode {
     SIGN_IN, SIGN_UP
 }
 
+private val REGISTRATION_PRESET_CATEGORIES = listOf(
+    "Retail & Commerce",
+    "Church & Ministry",
+    "Hospital & Clinic",
+    "Restaurant & Food",
+    "Family & Domestic",
+    "NGO & Community",
+    "Manufacturing",
+    "Freelance & Services"
+)
+
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AuthScreen(
     onAuthSuccess: () -> Unit
@@ -299,10 +375,11 @@ fun AuthScreen(
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
+    val selectedCategories = remember { mutableStateListOf("Retail & Commerce") }
+    var customCategoryInput by remember { mutableStateOf("") }
 
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var infoMsg by remember { mutableStateOf<String?>(null) }
-    var showDebugLogs by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         withFrameNanos { }
@@ -342,7 +419,6 @@ fun AuthScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Fin Blue Teddy Bear Mascot in Liquid Glass Halo
             Box(
                 modifier = Modifier
                     .size(114.dp)
@@ -393,7 +469,6 @@ fun AuthScreen(
                 )
             }
 
-            // Highlight Badges with Gummy Glyphs
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(22.dp),
@@ -411,21 +486,21 @@ fun AuthScreen(
                         tint = MaterialTheme.colorScheme.primary,
                         accent = MaterialTheme.colorScheme.tertiary,
                         title = "Fin Executive Intelligence",
-                        subtitle = "Rich KaTeX formulas, interactive plans & AI CEO coaching"
+                        subtitle = "KaTeX formulas, weekly wallet AI to-dos & ledger drafting"
                     )
                     AuthFeatureRow(
                         kind = FinGlyphKind.WALLET_3D,
                         tint = MaterialTheme.colorScheme.secondary,
                         accent = MaterialTheme.colorScheme.primary,
-                        title = "Complete Business Operating System",
-                        subtitle = "Finance, POS, inventory, CRM, payroll & PDF/Excel exports"
+                        title = "Domestic & Business Workspaces",
+                        subtitle = "Multi-currency wallets with 25–30 day post-closing analytics"
                     )
                     AuthFeatureRow(
                         kind = FinGlyphKind.SHIELD_GUMMY,
                         tint = MaterialTheme.colorScheme.tertiary,
                         accent = MaterialTheme.colorScheme.primary,
-                        title = "Google + Supabase Auth Isolation",
-                        subtitle = "Create your business profile with offline sync & biometric lock"
+                        title = "Synced Google + Supabase Auth",
+                        subtitle = "Encrypted profile sync, offline SQLite cache & biometric lock"
                     )
                 }
             }
@@ -464,7 +539,6 @@ fun AuthScreen(
                 }
             }
 
-            // Google Sign-In Button
             Button(
                 onClick = {
                     errorMsg = null
@@ -531,7 +605,6 @@ fun AuthScreen(
                 HorizontalDivider(modifier = Modifier.weight(1f))
             }
 
-            // Supabase Email & Password Card
             Card(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(22.dp),
@@ -591,7 +664,7 @@ fun AuthScreen(
                                 OutlinedTextField(
                                     value = businessName,
                                     onValueChange = { businessName = it },
-                                    label = { Text("Business Name") },
+                                    label = { Text("Organization / Workspace Name") },
                                     leadingIcon = {
                                         Icon(Icons.Rounded.Business, contentDescription = null)
                                     },
@@ -601,6 +674,59 @@ fun AuthScreen(
                                         .testTag("auth_business_name_input"),
                                     shape = RoundedCornerShape(14.dp)
                                 )
+                                Text(
+                                    text = "Business / Organization Categories",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    (REGISTRATION_PRESET_CATEGORIES + selectedCategories).distinct().forEach { cat ->
+                                        val active = cat in selectedCategories
+                                        FilterChip(
+                                            selected = active,
+                                            onClick = {
+                                                if (active && selectedCategories.size > 1) {
+                                                    selectedCategories.remove(cat)
+                                                } else if (!active) {
+                                                    selectedCategories.add(cat)
+                                                }
+                                            },
+                                            label = { Text(cat) }
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedTextField(
+                                        value = customCategoryInput,
+                                        onValueChange = { customCategoryInput = it },
+                                        label = { Text("Other Category (specify)") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("auth_custom_category_input"),
+                                        shape = RoundedCornerShape(14.dp)
+                                    )
+                                    OutlinedButton(
+                                        onClick = {
+                                            val clean = customCategoryInput.trim()
+                                            if (clean.isNotBlank() && clean !in selectedCategories) {
+                                                selectedCategories.add(clean)
+                                                customCategoryInput = ""
+                                            }
+                                        },
+                                        modifier = Modifier.testTag("auth_add_category_btn")
+                                    ) {
+                                        Icon(Icons.Rounded.Add, contentDescription = "Add Category", modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Add")
+                                    }
+                                }
                             }
 
                             OutlinedTextField(
@@ -660,11 +786,14 @@ fun AuthScreen(
                                     is SupabaseAuthResult.Authenticated -> {
                                         preferences.saveSupabaseSession(res.session)
                                         if (emailMode == EmailAuthMode.SIGN_UP) {
+                                            val cats = selectedCategories.toList()
                                             preferences.saveExtendedProfile(
                                                 uid = res.session.userId,
                                                 profile = ExtendedAccountProfile(
                                                     ownerName = fullName.trim().ifBlank { res.session.fullName },
                                                     businessName = businessName.trim().ifBlank { "My Business" },
+                                                    industry = cats.firstOrNull() ?: "Retail & Commerce",
+                                                    customCategories = cats,
                                                     email = res.session.email
                                                 ),
                                                 markSetupDone = false
@@ -713,15 +842,6 @@ fun AuthScreen(
                 }
             }
 
-            TextButton(
-                onClick = { showDebugLogs = true },
-                modifier = Modifier.testTag("auth_debug_logs_button")
-            ) {
-                Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("View Error Logs & Debug Symbols")
-            }
-
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -735,10 +855,6 @@ fun AuthScreen(
                 )
             }
         }
-    }
-
-    if (showDebugLogs) {
-        DebugErrorLogDialog(onDismiss = { showDebugLogs = false })
     }
 }
 

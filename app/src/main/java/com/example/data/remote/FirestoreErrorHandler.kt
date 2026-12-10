@@ -2,6 +2,15 @@ package com.example.data.remote
 
 import android.util.Log
 import com.example.BuildConfig
+import com.example.data.model.BillingCycle
+import com.example.data.model.SUPER_ADMIN_EMAIL
+import com.example.data.model.SubscriptionGrant
+import com.example.data.model.SubscriptionTier
+import com.example.data.model.WalletAccount
+import com.example.data.model.WalletTodoItem
+import com.example.data.model.WorkspaceRecord
+import com.example.data.model.resolveEffectiveTier
+import com.example.data.model.safeEnumValueOf
 import com.example.security.CrashDiagnosticLogger
 import com.example.security.safeFirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -14,6 +23,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 
 enum class OperationType(val value: String) {
@@ -65,8 +75,7 @@ fun handleFirestoreError(
 }
 
 /**
- * Optional Supabase REST mirror client using public project URL and Secrets-injected publishable key.
- * Never embeds direct PostgreSQL credentials or database passwords on the device.
+ * Supabase REST mirror client using public project URL and Secrets-injected publishable key.
  */
 class SupabaseMirrorClient {
     private val client = OkHttpClient.Builder()
@@ -109,6 +118,56 @@ class SupabaseMirrorClient {
         }
     }
 
+    suspend fun fetchSubscriptionGrant(
+        email: String,
+        userId: String,
+        bearerToken: String? = null
+    ): SubscriptionGrant? = withContext(Dispatchers.IO) {
+        if (!isConfigured()) return@withContext null
+        val authBearer = bearerToken?.takeIf { it.isNotBlank() } ?: BuildConfig.SUPABASE_PUBLISHABLE_KEY
+        val normalizedEmail = email.trim().lowercase()
+        val filter = buildList {
+            if (userId.isNotBlank()) add("user_id.eq.${URLEncoder.encode(userId, "UTF-8")}")
+            if (normalizedEmail.isNotBlank()) add("email.eq.${URLEncoder.encode(normalizedEmail, "UTF-8")}")
+        }.joinToString(",")
+        if (filter.isBlank()) return@withContext null
+
+        try {
+            val req = Request.Builder()
+                .url("${BuildConfig.SUPABASE_URL.trimEnd('/')}/rest/v1/pocketceo_subscriptions?or=($filter)&order=updated_at.desc&limit=1")
+                .header("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer $authBearer")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use null
+                val body = resp.body?.string().orEmpty().trim()
+                if (!body.startsWith("[")) return@use null
+                val arr = JSONArray(body)
+                if (arr.length() == 0) return@use null
+                val obj = arr.getJSONObject(0)
+                val rawTier = safeEnumValueOf(obj.optString("tier"), SubscriptionTier.FREE)
+                val expires = obj.optLong("expires_at_millis", 0L)
+                val effective = resolveEffectiveTier(rawTier, expires)
+                SubscriptionGrant(
+                    id = obj.optString("id"),
+                    email = obj.optString("email", normalizedEmail),
+                    userId = obj.optString("user_id", userId),
+                    tier = effective.name,
+                    billingCycle = safeEnumValueOf(obj.optString("billing_cycle"), BillingCycle.MONTHLY).name,
+                    startsAtMillis = obj.optLong("starts_at_millis", 0L),
+                    expiresAtMillis = if (effective == SubscriptionTier.FREE) 0L else expires,
+                    grantedBy = obj.optString("granted_by", SUPER_ADMIN_EMAIL)
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("SupabaseMirror", "fetchSubscriptionGrant failed: ${e.message}")
+            null
+        }
+    }
+
     suspend fun upsertProfile(
         userId: String,
         ownerName: String,
@@ -131,7 +190,70 @@ class SupabaseMirrorClient {
             put("tax_rate_percent", taxRatePercent)
             put("monthly_goal", monthlyGoal)
             put("subscription_tier", subscriptionTier)
-            if (!email.isNullOrBlank()) put("email", email)
+            if (!email.isNullOrBlank()) put("email", email.trim().lowercase())
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun upsertWorkspace(
+        ws: WorkspaceRecord,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_workspaces",
+        json = JSONObject().apply {
+            put("id", ws.id)
+            put("user_id", ws.userId)
+            put("name", ws.name)
+            put("workspace_kind", ws.workspaceKind)
+            put("categories", ws.categories)
+            put("max_wallets", ws.maxWallets)
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun upsertWallet(
+        wallet: WalletAccount,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_wallets",
+        json = JSONObject().apply {
+            put("id", wallet.id)
+            put("user_id", wallet.userId)
+            put("workspace_id", wallet.workspaceId)
+            put("name", wallet.name)
+            put("wallet_type", wallet.walletType)
+            put("country_code", wallet.countryCode)
+            put("country_name", wallet.countryName)
+            put("currency_code", wallet.currencyCode)
+            put("currency_symbol", wallet.currencySymbol)
+            put("opening_capital", wallet.openingCapital)
+            put("opening_income", wallet.openingIncome)
+            put("opening_expenses", wallet.openingExpenses)
+            put("target_reserve", wallet.targetReserve)
+            put("closing_cycle_days", wallet.closingCycleDays)
+            put("cycle_start_millis", wallet.cycleStartMillis)
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun upsertWalletTodo(
+        todo: WalletTodoItem,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_wallet_todos",
+        json = JSONObject().apply {
+            put("id", todo.id)
+            put("user_id", todo.userId)
+            put("workspace_id", todo.workspaceId)
+            put("wallet_id", todo.walletId)
+            put("week_number", todo.weekNumber)
+            put("title", todo.title)
+            put("suggestion", todo.suggestion)
+            put("category", todo.category)
+            put("status", todo.status)
         },
         upsert = true,
         bearerToken = bearerToken
@@ -157,6 +279,7 @@ class SupabaseMirrorClient {
     suspend fun upsertTransaction(
         id: String,
         userId: String,
+        walletId: String? = null,
         title: String,
         txType: String,
         category: String,
@@ -169,6 +292,7 @@ class SupabaseMirrorClient {
         json = JSONObject().apply {
             put("id", id)
             put("user_id", userId)
+            if (!walletId.isNullOrBlank()) put("wallet_id", walletId)
             put("title", title)
             put("tx_type", txType)
             put("category", category)
