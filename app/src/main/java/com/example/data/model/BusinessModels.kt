@@ -454,3 +454,26 @@ data class BusinessAlert(
         "updatedAt" to FieldValue.serverTimestamp()
     )
 }
+
+@Keep
+@IgnoreExtraProperties
+data class ChatMessageRecord(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val isUser: Boolean = false,
+    val roleLabel: String = "Fin",
+    val text: String = "",
+    val createdAtMillis: Long = System.currentTimeMillis(),
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    fun toCreateMap(): Map<String, Any> = mapOf(
+        "userId" to userId,
+        "isUser" to isUser,
+        "roleLabel" to roleLabel.trim().take(80).ifBlank { if (isUser) "You" else "Fin" },
+        "text" to text.trim().take(15_000).ifBlank { "..." },
+        "createdAtMillis" to createdAtMillis.coerceAtLeast(0L),
+        "createdAt" to FieldValue.serverTimestamp(),
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+}

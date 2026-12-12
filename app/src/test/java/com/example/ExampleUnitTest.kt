@@ -147,4 +147,33 @@ class ExampleUnitTest {
             assertFalse(auth.isConfigured())
         }
     }
+
+    @Test
+    fun chatMessageRecord_toCreateMap_matchesSchemaAndBounds() {
+        val record = com.example.data.model.ChatMessageRecord(
+            id = "msg_1",
+            userId = "user_abc",
+            isUser = true,
+            roleLabel = "You",
+            text = "Analyze my 30-day closing profit",
+            createdAtMillis = 1_700_000_000_000L
+        )
+        val map = record.toCreateMap()
+        assertFalse(map.containsKey("id"))
+        assertEquals("user_abc", map["userId"])
+        assertEquals(true, map["isUser"])
+        assertEquals("You", map["roleLabel"])
+        assertEquals("Analyze my 30-day closing profit", map["text"])
+        assertEquals(1_700_000_000_000L, map["createdAtMillis"])
+    }
+
+    @Test
+    fun finAiRepository_activeEngineLabel_omitsInternalProviderNames() {
+        val label = FinAiRepository().activeEngineLabel()
+        assertTrue(label.contains("Fin"))
+        val forbidden = listOf("Gemini", "OpenAI", "Prexzy", "Firebase", "Supabase", "Firestore")
+        forbidden.forEach { term ->
+            assertFalse("Engine label must not disclose '$term'", label.contains(term, ignoreCase = true))
+        }
+    }
 }

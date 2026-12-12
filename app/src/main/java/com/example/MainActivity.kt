@@ -93,6 +93,7 @@ import com.example.ui.components.CreateWalletDialog
 import com.example.ui.components.CreateWorkspaceDialog
 import com.example.ui.components.FirstLaunchLanguageScreen
 import com.example.ui.components.LanguageCountryPickerDialog
+import com.example.ui.components.PocketCeoLandingScreen
 import com.example.ui.components.StrictTermsGateScreen
 import com.example.ui.screens.DashboardScreen
 import com.example.ui.screens.FinAiScreen
@@ -126,6 +127,7 @@ private data class NavItem(
 )
 
 internal fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    trySend(currentUser)
     val listener = FirebaseAuth.AuthStateListener { auth ->
         trySend(auth.currentUser)
     }
@@ -217,17 +219,67 @@ fun AppNavigation(
     preferences: PreferencesManager,
     auth: FirebaseAuth? = remember(activity) { safeFirebaseAuth(activity) }
 ) {
+    val scope = rememberCoroutineScope()
     val authFlow = remember(auth) { auth?.authStateFlow() ?: flowOf(null) }
     val firebaseUser by authFlow.collectAsStateWithLifecycle(initialValue = auth?.currentUser)
-    val supabaseSession by preferences.supabaseSession.collectAsStateWithLifecycle(initialValue = null)
+    var forcedFirebaseUser by remember(auth) { mutableStateOf(auth?.currentUser) }
+    LaunchedEffect(firebaseUser) {
+        forcedFirebaseUser = firebaseUser
+    }
 
-    val activeUserId = firebaseUser?.uid ?: supabaseSession?.userId
-    val activeEmail = firebaseUser?.email ?: supabaseSession?.email.orEmpty()
-    val activeDisplayName = firebaseUser?.displayName ?: supabaseSession?.fullName.orEmpty()
+    val supabaseSession by preferences.supabaseSession.collectAsStateWithLifecycle(initialValue = null)
+    val effectiveFirebaseUser = firebaseUser ?: forcedFirebaseUser
+
+    val activeUserId = effectiveFirebaseUser?.uid ?: supabaseSession?.userId
+    val activeEmail = effectiveFirebaseUser?.email ?: supabaseSession?.email.orEmpty()
+    val activeDisplayName = effectiveFirebaseUser?.displayName ?: supabaseSession?.fullName.orEmpty()
+
+    val currentLang by preferences.selectedLanguageCode.collectAsStateWithLifecycle(initialValue = "en")
+    val currentCountry by preferences.selectedCountryCode.collectAsStateWithLifecycle(initialValue = "ZW")
+    var authEntryCreateMode by remember { mutableStateOf<Boolean?>(null) }
+    var showLandingLanguagePicker by remember { mutableStateOf(false) }
+    var showLandingTutorial by remember { mutableStateOf(false) }
 
     if (activeUserId == null) {
-        AuthScreen(onAuthSuccess = {})
+        val createMode = authEntryCreateMode
+        if (createMode == null) {
+            PocketCeoLandingScreen(
+                selectedLanguageCode = currentLang,
+                selectedCountryCode = currentCountry,
+                onSignInClick = { authEntryCreateMode = false },
+                onCreateAccountClick = { authEntryCreateMode = true },
+                onOpenLanguage = { showLandingLanguagePicker = true },
+                onOpenTutorial = { showLandingTutorial = true }
+            )
+            if (showLandingLanguagePicker) {
+                LanguageCountryPickerDialog(
+                    currentLanguageCode = currentLang,
+                    currentCountryCode = currentCountry,
+                    onSelect = { lang, country ->
+                        scope.launch { preferences.setLanguageAndCountry(lang, country, markFirstLaunchDone = true) }
+                    },
+                    onDismiss = { showLandingLanguagePicker = false }
+                )
+            }
+            if (showLandingTutorial) {
+                AppTutorialDialog(
+                    onDismiss = { showLandingTutorial = false }
+                )
+            }
+        } else {
+            AuthScreen(
+                initialCreateAccountMode = createMode,
+                onBackToLanding = { authEntryCreateMode = null },
+                onAuthSuccess = {
+                    val refreshed = safeFirebaseAuth(activity)
+                    forcedFirebaseUser = refreshed?.currentUser ?: auth?.currentUser
+                }
+            )
+        }
     } else {
+        LaunchedEffect(activeUserId) {
+            authEntryCreateMode = null
+        }
         key(activeUserId) {
             PocketCeoApp(
                 currentUserId = activeUserId,
@@ -235,7 +287,8 @@ fun AppNavigation(
                 currentUserDisplayName = activeDisplayName,
                 supabaseSession = supabaseSession,
                 preferences = preferences,
-                activity = activity
+                activity = activity,
+                onSignedOut = { forcedFirebaseUser = null }
             )
         }
     }
@@ -248,7 +301,8 @@ fun PocketCeoApp(
     currentUserDisplayName: String,
     supabaseSession: SupabaseUserSession?,
     preferences: PreferencesManager,
-    activity: FragmentActivity
+    activity: FragmentActivity,
+    onSignedOut: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -302,6 +356,9 @@ fun PocketCeoApp(
     val aiChatError by viewModel.aiChatError.collectAsStateWithLifecycle()
     val aiPlanState by viewModel.aiPlanState.collectAsStateWithLifecycle()
     val receiptScanState by viewModel.receiptScanState.collectAsStateWithLifecycle()
+    val productScanState by viewModel.productScanState.collectAsStateWithLifecycle()
+    val isRestoringHistory by viewModel.isRestoringHistory.collectAsStateWithLifecycle()
+    val lastRestoreSummary by viewModel.lastRestoreSummary.collectAsStateWithLifecycle()
     val isGeneratingTodos by viewModel.isGeneratingTodos.collectAsStateWithLifecycle()
     val isDiagnosingWallet by viewModel.isDiagnosingWallet.collectAsStateWithLifecycle()
     val walletDiagnosisPreview by viewModel.walletDiagnosisPreview.collectAsStateWithLifecycle()
@@ -419,7 +476,7 @@ fun PocketCeoApp(
                 isSaving = isSavingProfile,
                 onCompleteSetup = viewModel::completeProfileSetup,
                 onSignOut = {
-                    signOut(credentialManager, preferences, scope)
+                    signOut(credentialManager, preferences, scope, onSignOutComplete = onSignedOut)
                 }
             )
             return
@@ -579,11 +636,22 @@ fun PocketCeoApp(
                                 state = workspaceState,
                                 initialTab = opsInitialTab,
                                 receiptScanState = receiptScanState,
+                                productScanState = productScanState,
                                 isDraftingLedger = isDraftingLedger,
                                 onDraftLedgerWithAi = viewModel::draftLedgerEntryWithAi,
                                 onCheckExportQuota = { fmt -> viewModel.canExportAndConsume(fmt, context) },
                                 onScanReceipt = viewModel::scanReceiptImage,
                                 onResetReceiptScan = viewModel::resetReceiptScan,
+                                onScanProductLabel = viewModel::scanProductLabelImage,
+                                onResetProductScan = viewModel::resetProductScan,
+                                onAskFinInvoiceFollowUp = { tx ->
+                                    val curSym = workspaceState.activeWallet()?.currencySymbol ?: workspaceState.profile.currencySymbol
+                                    viewModel.selectFinRole(com.example.data.ai.FinRole.ACCOUNTANT)
+                                    viewModel.askFin(
+                                        "Draft a polite, professional payment follow-up reminder and cash recovery plan for ${tx.txType} '${tx.title}' ($curSym${PocketCeoViewModel.formatNum(tx.amount)}, status ${tx.status}, party ${tx.counterparty ?: "Client"})."
+                                    )
+                                    navigateTop(ROUTE_FIN_AI)
+                                },
                                 onRecordTransaction = { title, type, cat, amt, status, party, notes ->
                                     viewModel.recordTransaction(title, type, cat, amt, status, party, notes, context)
                                 },
@@ -618,6 +686,10 @@ fun PocketCeoApp(
                                 notificationsEnabled = notificationsEnabled,
                                 selectedLanguageCode = selectedLanguageCode,
                                 selectedCountryCode = selectedCountryCode,
+                                isRestoringHistory = isRestoringHistory,
+                                lastRestoreSummary = lastRestoreSummary,
+                                onRestoreHistoryNow = viewModel::restoreHistoryNow,
+                                onExportFullBackupJson = viewModel::buildFullHistoryJsonBackup,
                                 onSelectTheme = viewModel::setThemePreference,
                                 onToggleBiometric = { enable ->
                                     if (enable) biometricUnlocked = true
@@ -630,7 +702,7 @@ fun PocketCeoApp(
                                 onUpdateProfile = viewModel::updateProfile,
                                 onSyncNow = viewModel::syncNow,
                                 onSignOut = {
-                                    signOut(credentialManager, preferences, scope)
+                                    signOut(credentialManager, preferences, scope, onSignOutComplete = onSignedOut)
                                 }
                             )
                         }

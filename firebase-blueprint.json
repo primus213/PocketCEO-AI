@@ -183,6 +183,21 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "title", "message", "alertType", "readFlag", "createdAt", "updatedAt"]
+    },
+    "ChatMessageRecord": {
+      "title": "ChatMessageRecord",
+      "description": "Persisted user and Fin AI conversation message for history sync and restore.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "isUser": { "type": "boolean" },
+        "roleLabel": { "type": "string" },
+        "text": { "type": "string" },
+        "createdAtMillis": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "isUser", "roleLabel", "text", "createdAtMillis", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -225,6 +240,10 @@
     "/users/{userId}/alerts/{alertId}": {
       "schema": { "$ref": "#/entities/BusinessAlert" },
       "description": "User-scoped Fin alerts and activity logs"
+    },
+    "/users/{userId}/chat_messages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessageRecord" },
+      "description": "User-scoped Fin AI conversation history"
     }
   }
 }

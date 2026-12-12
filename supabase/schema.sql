@@ -25,6 +25,7 @@ create table if not exists public.pocketceo_events (
 create table if not exists public.pocketceo_transactions (
     id text primary key,
     user_id text not null,
+    wallet_id text,
     title text not null,
     tx_type text not null,
     category text not null,
@@ -166,3 +167,53 @@ create policy "pocketceo_subscriptions_admin_write" on public.pocketceo_subscrip
         lower(coalesce(auth.jwt() ->> 'email', '')) = 'traxxiontech@gmail.com'
     );
 
+-- Chat History, Customers, Employees & Alerts for Full History Store & Restore
+create table if not exists public.pocketceo_chat_messages (
+    id text primary key,
+    user_id text not null,
+    is_user boolean not null default false,
+    role_label text not null default 'Fin',
+    text text not null,
+    created_at_millis bigint not null default 0,
+    updated_at timestamptz not null default now()
+);
+
+create table if not exists public.pocketceo_customers (
+    id text primary key,
+    user_id text not null,
+    name text not null,
+    email text not null default '',
+    phone text not null default '',
+    loyalty_points bigint not null default 0,
+    total_spent double precision not null default 0,
+    notes text,
+    updated_at timestamptz not null default now()
+);
+
+create table if not exists public.pocketceo_employees (
+    id text primary key,
+    user_id text not null,
+    name text not null,
+    role text not null,
+    salary_monthly double precision not null default 0,
+    shift text not null default '09:00 - 17:00',
+    attendance_status text not null default 'PRESENT',
+    performance_score bigint not null default 85,
+    updated_at timestamptz not null default now()
+);
+
+alter table public.pocketceo_chat_messages enable row level security;
+alter table public.pocketceo_customers enable row level security;
+alter table public.pocketceo_employees enable row level security;
+
+create policy "pocketceo_chat_messages_own" on public.pocketceo_chat_messages
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_customers_own" on public.pocketceo_customers
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);
+
+create policy "pocketceo_employees_own" on public.pocketceo_employees
+    for all using (auth.uid()::text = user_id)
+    with check (auth.uid()::text = user_id);

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.Log
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -30,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Business
@@ -50,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -84,6 +87,8 @@ import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.local.ExtendedAccountProfile
 import com.example.data.local.PreferencesManager
+import com.example.data.model.BusinessProfile
+import com.example.data.model.SubscriptionTier
 import com.example.data.remote.SupabaseAuthResult
 import com.example.data.remote.SupabaseAuthService
 import com.example.data.remote.SupabaseMirrorClient
@@ -100,8 +105,8 @@ import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Co
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.firestore.FieldValue
-import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -127,7 +132,25 @@ private fun resolveDefaultWebClientId(context: Context): String? {
         ?.takeIf { it.isNotBlank() }
 }
 
-private suspend fun syncGoogleUserDetails(
+private suspend fun saveLocalGoogleDetailsFast(
+    context: Context,
+    firebaseUser: FirebaseUser?,
+    credential: GoogleIdTokenCredential? = null
+) {
+    val user = firebaseUser ?: return
+    val uid = user.uid
+    val email = user.email.orEmpty().ifBlank { credential?.id.orEmpty() }
+    val displayName = user.displayName.orEmpty().ifBlank {
+        credential?.displayName.orEmpty().ifBlank { email.substringBefore("@") }
+    }
+    val photoUrl = user.photoUrl?.toString().orEmpty().ifBlank {
+        credential?.profilePictureUri?.toString().orEmpty()
+    }
+    val prefs = PreferencesManager(context.applicationContext)
+    prefs.saveGoogleAccountDetails(uid, email, displayName, photoUrl)
+}
+
+private fun syncGoogleUserDetailsInBackground(
     context: Context,
     firebaseUser: FirebaseUser?,
     credential: GoogleIdTokenCredential? = null
@@ -142,41 +165,55 @@ private suspend fun syncGoogleUserDetails(
         credential?.profilePictureUri?.toString().orEmpty()
     }
 
-    val prefs = PreferencesManager(context.applicationContext)
-    prefs.saveGoogleAccountDetails(uid, email, displayName, photoUrl)
-
-    // Sync Google auth profile to Firestore & Supabase mirror
-    runCatching {
-        val db = safeFirebaseFirestore(
-            context.applicationContext,
-            context.applicationContext.getString(R.string.firestore_database_id)
-        )
-        if (db != null) {
-            val payload = hashMapOf<String, Any>(
-                "userId" to uid,
-                "email" to email.trim().lowercase(),
-                "ownerName" to displayName.trim().take(100),
-                "photoUrl" to photoUrl.trim().take(500),
-                "updatedAt" to FieldValue.serverTimestamp()
+    CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+        runCatching {
+            val db = safeFirebaseFirestore(
+                context.applicationContext,
+                context.applicationContext.getString(R.string.firestore_database_id)
             )
-            db.collection("users").document(uid).set(payload, SetOptions.merge()).await()
+            if (db != null) {
+                val docRef = db.collection("users").document(uid)
+                val existing = docRef.get().await()
+                if (!existing.exists()) {
+                    val newProfile = BusinessProfile(
+                        userId = uid,
+                        ownerName = displayName.trim().take(100),
+                        email = email.trim().lowercase(),
+                        photoUrl = photoUrl.trim().take(500),
+                        businessName = "My Business",
+                        currencySymbol = "$",
+                        taxRatePercent = 15.0,
+                        subscriptionTier = SubscriptionTier.FREE.name
+                    )
+                    docRef.set(newProfile.toCreateMap()).await()
+                } else {
+                    docRef.update(
+                        mapOf(
+                            "ownerName" to displayName.trim().take(100),
+                            "email" to email.trim().lowercase(),
+                            "photoUrl" to photoUrl.trim().take(500),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
+            }
+        }.onFailure {
+            Log.w("GoogleSync", "Cloud profile sync deferred: ${it.message}")
         }
-    }.onFailure {
-        Log.w("GoogleSync", "Firestore auth details sync paused: ${it.message}")
-    }
 
-    runCatching {
-        SupabaseMirrorClient().upsertProfile(
-            userId = uid,
-            ownerName = displayName,
-            businessName = "My Business",
-            industry = "Retail & Commerce",
-            currencySymbol = "$",
-            taxRatePercent = 15.0,
-            monthlyGoal = 10_000.0,
-            subscriptionTier = "FREE",
-            email = email
-        )
+        runCatching {
+            SupabaseMirrorClient().upsertProfile(
+                userId = uid,
+                ownerName = displayName,
+                businessName = "My Business",
+                industry = "Retail & Commerce",
+                currencySymbol = "$",
+                taxRatePercent = 15.0,
+                monthlyGoal = 10_000.0,
+                subscriptionTier = SubscriptionTier.FREE.name,
+                email = email
+            )
+        }
     }
 }
 
@@ -195,7 +232,8 @@ fun attemptAutoSignIn(
     val existingUser = auth.currentUser
     if (existingUser != null) {
         scope.launch {
-            syncGoogleUserDetails(context, existingUser)
+            saveLocalGoogleDetailsFast(context, existingUser)
+            syncGoogleUserDetailsInBackground(context, existingUser)
             onAuthSuccess()
         }
         return
@@ -220,7 +258,9 @@ fun attemptAutoSignIn(
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val googleCred = GoogleIdTokenCredential.createFrom(cred.data)
                 val result = auth.signInWithCredential(GoogleAuthProvider.getCredential(googleCred.idToken, null)).await()
-                syncGoogleUserDetails(context, result.user ?: auth.currentUser, googleCred)
+                val signedUser = result.user ?: auth.currentUser
+                saveLocalGoogleDetailsFast(context, signedUser, googleCred)
+                syncGoogleUserDetailsInBackground(context, signedUser, googleCred)
                 onAuthSuccess()
             } else {
                 onUnauthenticated()
@@ -238,23 +278,23 @@ fun onGoogleSignInClicked(
     onAuthSuccess: () -> Unit,
     onAuthError: (String) -> Unit,
     scope: CoroutineScope,
-    onAuthCancelled: () -> Unit = {}
+    onAuthCancelled: (String) -> Unit = {}
 ) {
     val auth = safeFirebaseAuth(context)
     if (auth == null) {
-        val msg = "Google Sign-In is unavailable because google-services.json was not bundled in this APK build. Use Supabase Email Sign-In below."
+        val msg = "Google Sign-In is unavailable on this build configuration. Use Email Sign-In below."
         CrashDiagnosticLogger.recordError("GoogleAuth", msg)
         onAuthError(msg)
         return
     }
     val activity = context.findActivity()
     if (activity == null) {
-        onAuthError("Unable to locate foreground screen for Google Sign-In. Please retry or use Email Login.")
+        onAuthError("Unable to locate foreground screen for Google Sign-In. Please retry or use Email Sign-In.")
         return
     }
     val clientId = resolveDefaultWebClientId(context)
     if (clientId == null) {
-        val msg = "Google Sign-In requires google-services.json configuration. Use Supabase Email Login below."
+        val msg = "Google Sign-In is not configured for this build. Use Email Sign-In below."
         CrashDiagnosticLogger.recordError("GoogleAuth", msg)
         onAuthError(msg)
         return
@@ -262,6 +302,15 @@ fun onGoogleSignInClicked(
 
     scope.launch {
         try {
+            // Fast path: if already signed into an active Google session, redirect immediately
+            val existing = auth.currentUser
+            if (existing != null) {
+                saveLocalGoogleDetailsFast(context, existing)
+                syncGoogleUserDetailsInBackground(context, existing)
+                onAuthSuccess()
+                return@launch
+            }
+
             val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
             val primaryRequest = GetCredentialRequest.Builder()
                 .addCredentialOption(signInOption)
@@ -290,29 +339,31 @@ fun onGoogleSignInClicked(
             if (primaryCred is CustomCredential && primaryCred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val googleCred = GoogleIdTokenCredential.createFrom(primaryCred.data)
                 val result = auth.signInWithCredential(GoogleAuthProvider.getCredential(googleCred.idToken, null)).await()
-                syncGoogleUserDetails(context, result.user ?: auth.currentUser, googleCred)
-                CrashDiagnosticLogger.recordInfo("GoogleAuth", "Google Sign-In succeeded & synced details.")
+                val signedUser = result.user ?: auth.currentUser
+                saveLocalGoogleDetailsFast(context, signedUser, googleCred)
+                syncGoogleUserDetailsInBackground(context, signedUser, googleCred)
+                CrashDiagnosticLogger.recordInfo("GoogleAuth", "Google Sign-In succeeded; redirecting to workspace.")
                 onAuthSuccess()
             } else {
                 onAuthError("Unexpected credential type received from Google Sign-In.")
             }
         } catch (e: GetCredentialCancellationException) {
             Log.w("Auth", "Google Sign-In flow cancelled or dismissed: ${e.message}", e)
-            onAuthCancelled()
+            onAuthCancelled("Google account picker was closed or unavailable on this device. Retry or sign in with Email below.")
         } catch (e: NoCredentialException) {
             CrashDiagnosticLogger.recordWarning("GoogleAuth", "No Google credentials found on device", e)
             onAuthError(
-                "No Google account is signed in on this device/emulator. Add a Google account in Android Settings or sign in with Supabase Email below."
+                "No Google account is signed in on this device. Add a Google account in Android Settings or sign in with Email below."
             )
         } catch (e: Exception) {
             CrashDiagnosticLogger.recordError("GoogleAuth", "Google Sign-In failed: ${e.localizedMessage}", e)
             val raw = e.localizedMessage.orEmpty()
             val friendly = when {
                 "16" in raw || "cannot find a matching credential" in raw.lowercase() ->
-                    "Google account picker could not match a credential on this device. Try adding a Google account in Settings or use Supabase Email Sign-In below."
+                    "Google account picker could not match an account on this device. Add a Google account in Settings or use Email Sign-In below."
                 "10" in raw || "developer error" in raw.lowercase() ->
-                    "Google Sign-In OAuth client mismatch on this build. Use Supabase Email Sign-In below or add your debug SHA-1 in Firebase Console."
-                else -> raw.ifBlank { "Google Sign-In failed. You can use Supabase Email Sign-In below." }
+                    "Google Sign-In configuration mismatch on this build. Please use Email Sign-In below."
+                else -> raw.ifBlank { "Google Sign-In failed. You can use Email Sign-In below." }
             }
             onAuthError(friendly)
         }
@@ -358,17 +409,25 @@ private val REGISTRATION_PRESET_CATEGORIES = listOf(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AuthScreen(
+    initialCreateAccountMode: Boolean = false,
+    onBackToLanding: (() -> Unit)? = null,
     onAuthSuccess: () -> Unit
 ) {
+    if (onBackToLanding != null) {
+        BackHandler { onBackToLanding() }
+    }
+
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val credentialManager = remember(context) { CredentialManager.create(context) }
     val preferences = remember(context) { PreferencesManager(context.applicationContext) }
-    val supabaseAuth = remember { SupabaseAuthService() }
+    val emailAuthService = remember { SupabaseAuthService() }
 
     var isGoogleLoading by remember { mutableStateOf(false) }
     var isEmailLoading by remember { mutableStateOf(false) }
-    var emailMode by remember { mutableStateOf(EmailAuthMode.SIGN_IN) }
+    var emailMode by remember(initialCreateAccountMode) {
+        mutableStateOf(if (initialCreateAccountMode) EmailAuthMode.SIGN_UP else EmailAuthMode.SIGN_IN)
+    }
 
     var fullName by remember { mutableStateOf("") }
     var businessName by remember { mutableStateOf("") }
@@ -381,16 +440,18 @@ fun AuthScreen(
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var infoMsg by remember { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(Unit) {
-        withFrameNanos { }
-        delay(300)
-        attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = onAuthSuccess,
-            onUnauthenticated = {},
-            scope = scope
-        )
+    LaunchedEffect(initialCreateAccountMode) {
+        if (!initialCreateAccountMode) {
+            withFrameNanos { }
+            delay(200)
+            attemptAutoSignIn(
+                context = context,
+                credentialManager = credentialManager,
+                onAuthSuccess = onAuthSuccess,
+                onUnauthenticated = {},
+                scope = scope
+            )
+        }
     }
 
     val isBusy = isGoogleLoading || isEmailLoading
@@ -419,9 +480,29 @@ fun AuthScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
+            if (onBackToLanding != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    TextButton(
+                        onClick = onBackToLanding,
+                        modifier = Modifier.testTag("auth_back_to_landing_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back to Overview",
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text("Back to Overview")
+                    }
+                }
+            }
+
             Box(
                 modifier = Modifier
-                    .size(114.dp)
+                    .size(110.dp)
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
@@ -462,7 +543,7 @@ fun AuthScreen(
                 )
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Meet Fin, your AI CEO & CFO created by Vincent Ganiza (Traxxion Tech)",
+                    text = "Sign in to sync your workspaces, wallets & Fin AI history across devices",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center
@@ -499,8 +580,8 @@ fun AuthScreen(
                         kind = FinGlyphKind.SHIELD_GUMMY,
                         tint = MaterialTheme.colorScheme.tertiary,
                         accent = MaterialTheme.colorScheme.primary,
-                        title = "Synced Google + Supabase Auth",
-                        subtitle = "Encrypted profile sync, offline SQLite cache & biometric lock"
+                        title = "Automatic History Store & Restore",
+                        subtitle = "Encrypted cloud account sync, offline cache & biometric lock"
                     )
                 }
             }
@@ -556,8 +637,9 @@ fun AuthScreen(
                             errorMsg = msg
                         },
                         scope = scope,
-                        onAuthCancelled = {
+                        onAuthCancelled = { cancelMessage ->
                             isGoogleLoading = false
+                            infoMsg = cancelMessage
                         }
                     )
                 },
@@ -598,7 +680,7 @@ fun AuthScreen(
             ) {
                 HorizontalDivider(modifier = Modifier.weight(1f))
                 Text(
-                    text = "OR SUPABASE EMAIL AUTH",
+                    text = "OR EMAIL ACCOUNT",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -630,7 +712,7 @@ fun AuthScreen(
                             label = { Text("Email Sign In") },
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("supabase_signin_tab")
+                                .testTag("email_signin_tab")
                         )
                         FilterChip(
                             selected = emailMode == EmailAuthMode.SIGN_UP,
@@ -641,7 +723,7 @@ fun AuthScreen(
                             label = { Text("Create Account") },
                             modifier = Modifier
                                 .weight(1f)
-                                .testTag("supabase_signup_tab")
+                                .testTag("email_signup_tab")
                         )
                     }
 
@@ -777,9 +859,9 @@ fun AuthScreen(
                             isEmailLoading = true
                             scope.launch {
                                 val res = if (emailMode == EmailAuthMode.SIGN_IN) {
-                                    supabaseAuth.signInWithEmail(email, password)
+                                    emailAuthService.signInWithEmail(email, password)
                                 } else {
-                                    supabaseAuth.signUpWithEmail(email, password, fullName, businessName)
+                                    emailAuthService.signUpWithEmail(email, password, fullName, businessName)
                                 }
                                 isEmailLoading = false
                                 when (res) {
@@ -815,7 +897,7 @@ fun AuthScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp)
-                            .testTag("supabase_email_submit_button"),
+                            .testTag("email_auth_submit_button"),
                         shape = RoundedCornerShape(14.dp)
                     ) {
                         if (isEmailLoading) {
@@ -832,9 +914,9 @@ fun AuthScreen(
                         }
                     }
 
-                    if (!supabaseAuth.isConfigured()) {
+                    if (!emailAuthService.isConfigured()) {
                         Text(
-                            text = "Note: Add SUPABASE_PUBLISHABLE_KEY in AI Studio Secrets to enable cloud email signup.",
+                            text = "Email cloud sign-in service is currently in offline setup mode. Use Google Sign-In above when available.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

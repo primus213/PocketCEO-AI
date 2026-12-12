@@ -15,8 +15,8 @@ class PocketCeoApplication : Application() {
         )
         if (!fbReady) {
             CrashDiagnosticLogger.recordWarning(
-                tag = "FirebaseInit",
-                message = "FirebaseApp not initialized (google-services.json not bundled in this APK). Running with Supabase Email Auth & offline Room persistence."
+                tag = "StartupInit",
+                message = "Cloud sync configuration offline in this build. Running with Email Auth & encrypted local offline cache."
             )
         }
     }

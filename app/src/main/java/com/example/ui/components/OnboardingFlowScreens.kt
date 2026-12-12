@@ -461,7 +461,7 @@ fun StrictTermsGateScreen(
                     )
                     PolicySection(
                         title = "4. Data Privacy, Security & Zero Cross-Tenant Access",
-                        body = "Your Google Sign-In and Supabase Auth accounts isolate your workspaces, wallets, and transactions under strict per-user security rules. Offline caches are stored locally on your device and synced over encrypted HTTPS/TLS channels."
+                        body = "Your Google Sign-In and Email accounts isolate your workspaces, wallets, transactions, and chat history under strict per-user access controls. Offline records stay safely cached on your device and sync over encrypted HTTPS/TLS channels."
                     )
                     PolicySection(
                         title = "5. Intellectual Property & Contact",
@@ -480,7 +480,7 @@ fun StrictTermsGateScreen(
                 ConsentCheckRow(
                     checked = acceptPrivacyChecked,
                     onCheckedChange = { acceptPrivacyChecked = it },
-                    text = "I accept the Privacy Policy & encrypted Google/Supabase data isolation.",
+                    text = "I accept the Privacy Policy & encrypted per-account data isolation.",
                     tag = "terms_checkbox_2"
                 )
                 ConsentCheckRow(

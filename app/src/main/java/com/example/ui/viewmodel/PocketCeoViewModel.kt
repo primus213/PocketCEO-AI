@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.ai.AiDraftedLedgerEntry
+import com.example.data.ai.ExtractedProductLabel
 import com.example.data.ai.ExtractedReceipt
 import com.example.data.ai.FinActionPlan
 import com.example.data.ai.FinAiRepository
@@ -18,6 +19,7 @@ import com.example.data.model.BillingCycle
 import com.example.data.model.BusinessAlert
 import com.example.data.model.BusinessProfile
 import com.example.data.model.BusinessTransaction
+import com.example.data.model.ChatMessageRecord
 import com.example.data.model.CustomerRecord
 import com.example.data.model.EmployeeRecord
 import com.example.data.model.InventoryProduct
@@ -34,6 +36,7 @@ import com.example.data.model.resolveEffectiveTier
 import com.example.data.model.safeEnumValueOf
 import com.example.data.remote.SupabaseMirrorClient
 import com.example.data.repository.BusinessRepository
+import com.example.data.repository.RestoreHistorySummary
 import com.example.security.FinNotificationHelper
 import com.example.ui.components.FinFontStyle
 import com.example.ui.components.FinRichParser
@@ -50,10 +53,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 
 data class DashboardKpis(
@@ -69,7 +75,10 @@ data class DashboardKpis(
     val healthScore: Int = 78,
     val lowStockCount: Int = 0,
     val customerCount: Int = 0,
-    val avgEmployeePerformance: Int = 0
+    val avgEmployeePerformance: Int = 0,
+    val grossMarginPercent: Double = 0.0,
+    val dailyBurnRate: Double = 0.0,
+    val cashRunwayDays: Int = 0
 )
 
 data class FinChatMessage(
@@ -91,6 +100,13 @@ sealed interface ReceiptScanUiState {
     data object Scanning : ReceiptScanUiState
     data class Extracted(val receipt: ExtractedReceipt) : ReceiptScanUiState
     data class Error(val message: String) : ReceiptScanUiState
+}
+
+sealed interface ProductScanUiState {
+    data object Idle : ProductScanUiState
+    data object Scanning : ProductScanUiState
+    data class Extracted(val label: ExtractedProductLabel) : ProductScanUiState
+    data class Error(val message: String) : ProductScanUiState
 }
 
 data class WorkspaceUiState(
@@ -356,11 +372,44 @@ class PocketCeoViewModel(
     private val _receiptScanState = MutableStateFlow<ReceiptScanUiState>(ReceiptScanUiState.Idle)
     val receiptScanState: StateFlow<ReceiptScanUiState> = _receiptScanState.asStateFlow()
 
+    private val _productScanState = MutableStateFlow<ProductScanUiState>(ProductScanUiState.Idle)
+    val productScanState: StateFlow<ProductScanUiState> = _productScanState.asStateFlow()
+
+    private val _isRestoringHistory = MutableStateFlow(false)
+    val isRestoringHistory: StateFlow<Boolean> = _isRestoringHistory.asStateFlow()
+
+    private val _lastRestoreSummary = MutableStateFlow<RestoreHistorySummary?>(null)
+    val lastRestoreSummary: StateFlow<RestoreHistorySummary?> = _lastRestoreSummary.asStateFlow()
+
     private val chatHistory = mutableListOf<Content>()
 
     init {
+        viewModelScope.launch {
+            repository.observeChatMessages(currentUserId)
+                .catch {
+                    repository.observeOfflineChatMessages(currentUserId).collect { emit(it) }
+                }
+                .collect { persisted ->
+                    val mapped = persisted.map {
+                        FinChatMessage(
+                            id = it.id,
+                            isUser = it.isUser,
+                            roleLabel = it.roleLabel,
+                            text = it.text
+                        )
+                    }
+                    _chatMessages.value = mapped
+                    chatHistory.clear()
+                    persisted.takeLast(24).forEach { msg ->
+                        chatHistory.add(
+                            content(if (msg.isUser) "user" else "model") { text(msg.text) }
+                        )
+                    }
+                }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             repository.syncPendingOfflineRecords(currentUserId)
+            restoreUserDataAndHistory(silent = true)
             refreshSubscriptionGrantInternal()
         }
     }
@@ -455,6 +504,11 @@ class PocketCeoViewModel(
         val overduePenalty = if (outstanding > paidIncome && paidIncome > 0) 10 else 0
         val score = if (scopedTxs.isEmpty() && activeWallet == null) 70 else (65 + marginBonus - stockPenalty - overduePenalty).coerceIn(18, 99)
 
+        val grossMarginPct = if (paidIncome > 0.0) ((netProfit / paidIncome) * 100.0).coerceIn(-999.0, 100.0) else 0.0
+        val cycleDays = (activeWallet?.closingCycleDays ?: 30).coerceAtLeast(1)
+        val dailyBurn = if (expenses > 0.0) expenses / cycleDays.toDouble() else 0.0
+        val runwayDays = if (dailyBurn > 0.0) (cashFlow.coerceAtLeast(0.0) / dailyBurn).toInt().coerceIn(0, 3650) else 0
+
         return DashboardKpis(
             revenueToday = todayRev,
             weeklyRevenue = weekRev,
@@ -468,7 +522,10 @@ class PocketCeoViewModel(
             healthScore = score,
             lowStockCount = lowStockCount,
             customerCount = customers.size,
-            avgEmployeePerformance = avgPerf
+            avgEmployeePerformance = avgPerf,
+            grossMarginPercent = grossMarginPct,
+            dailyBurnRate = dailyBurn,
+            cashRunwayDays = runwayDays
         )
     }
 
@@ -714,20 +771,29 @@ class PocketCeoViewModel(
         chatHistory.clear()
         _chatMessages.value = emptyList()
         _aiChatError.value = null
+        viewModelScope.launch {
+            repository.clearChatMessages(currentUserId)
+        }
     }
 
     fun togglePlanStep(messageId: String, planBlockIndex: Int, itemIndex: Int) {
+        var updatedText: String? = null
         _chatMessages.update { list ->
             list.map { msg ->
                 if (msg.id == messageId) {
-                    msg.copy(
-                        text = FinRichParser.togglePlanItemInRawText(
-                            rawText = msg.text,
-                            targetPlanIndex = planBlockIndex,
-                            targetItemIndex = itemIndex
-                        )
+                    val next = FinRichParser.togglePlanItemInRawText(
+                        rawText = msg.text,
+                        targetPlanIndex = planBlockIndex,
+                        targetItemIndex = itemIndex
                     )
+                    updatedText = next
+                    msg.copy(text = next)
                 } else msg
+            }
+        }
+        updatedText?.let { text ->
+            viewModelScope.launch {
+                repository.updateChatMessageText(currentUserId, messageId, text)
             }
         }
     }
@@ -755,8 +821,9 @@ class PocketCeoViewModel(
         _streamingReply.value = ""
 
         val role = _selectedFinRole.value
+        val nowMs = System.currentTimeMillis()
         val userMsg = FinChatMessage(
-            id = "u_${System.currentTimeMillis()}",
+            id = "u_$nowMs",
             isUser = true,
             roleLabel = "You",
             text = trimmed
@@ -764,6 +831,17 @@ class PocketCeoViewModel(
         _chatMessages.update { it + userMsg }
 
         viewModelScope.launch {
+            repository.saveChatMessage(
+                currentUserId,
+                ChatMessageRecord(
+                    id = userMsg.id,
+                    userId = currentUserId,
+                    isUser = true,
+                    roleLabel = userMsg.roleLabel,
+                    text = userMsg.text,
+                    createdAtMillis = nowMs
+                )
+            )
             try {
                 var finalReply = ""
                 aiRepository.streamFinAdvice(
@@ -779,14 +857,27 @@ class PocketCeoViewModel(
                     preferences.recordAiChatUsage(currentUserId)
                     chatHistory.add(content("user") { text(trimmed) })
                     chatHistory.add(content("model") { text(finalReply) })
-                    _chatMessages.update {
-                        it + FinChatMessage(
-                            id = "f_${System.currentTimeMillis()}",
-                            isUser = false,
-                            roleLabel = "Fin · ${role.label}",
-                            text = finalReply
-                        )
+                    val replyNow = System.currentTimeMillis()
+                    val replyMsg = FinChatMessage(
+                        id = "f_$replyNow",
+                        isUser = false,
+                        roleLabel = "Fin · ${role.label}",
+                        text = finalReply
+                    )
+                    _chatMessages.update { list ->
+                        if (list.any { it.id == replyMsg.id }) list else list + replyMsg
                     }
+                    repository.saveChatMessage(
+                        currentUserId,
+                        ChatMessageRecord(
+                            id = replyMsg.id,
+                            userId = currentUserId,
+                            isUser = false,
+                            roleLabel = replyMsg.roleLabel,
+                            text = replyMsg.text,
+                            createdAtMillis = replyNow
+                        )
+                    )
                 }
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "Fin AI timed out", e)
@@ -839,6 +930,27 @@ class PocketCeoViewModel(
 
     fun resetReceiptScan() {
         _receiptScanState.value = ReceiptScanUiState.Idle
+    }
+
+    fun scanProductLabelImage(bitmap: Bitmap) {
+        _productScanState.value = ProductScanUiState.Scanning
+        viewModelScope.launch {
+            try {
+                val label = aiRepository.scanProductLabelFromBitmap(bitmap)
+                _productScanState.value = ProductScanUiState.Extracted(label)
+            } catch (e: TimeoutCancellationException) {
+                _productScanState.value = ProductScanUiState.Error("Product scan timed out. Try a clearer photo.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Product label scan failed", e)
+                _productScanState.value = ProductScanUiState.Error(e.localizedMessage ?: "Failed to scan product label.")
+            }
+        }
+    }
+
+    fun resetProductScan() {
+        _productScanState.value = ProductScanUiState.Idle
     }
 
     fun completeProfileSetup(profile: ExtendedAccountProfile) {
@@ -1147,14 +1259,152 @@ class PocketCeoViewModel(
         }
     }
 
+    fun restoreHistoryNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            restoreUserDataAndHistory(silent = false)
+        }
+    }
+
+    private suspend fun restoreUserDataAndHistory(silent: Boolean) {
+        if (_isRestoringHistory.value) return
+        _isRestoringHistory.value = true
+        try {
+            val res = repository.restoreAllUserHistoryFromCloud(currentUserId)
+            res.onSuccess { summary ->
+                _lastRestoreSummary.value = summary
+                val restoredProf = summary.restoredProfile
+                if (restoredProf != null) {
+                    val localExt = extendedProfileFlow.value
+                    val localSetupDone = preferences.isProfileSetupDone(currentUserId).first()
+                    val resolvedTier = resolveEffectiveTier(
+                        safeEnumValueOf(restoredProf.subscriptionTier, localExt.effectiveTier()),
+                        restoredProf.subscriptionExpiresAtMillis.takeIf { it > 0L } ?: localExt.subscriptionExpiresAtMillis
+                    )
+                    val merged = localExt.copy(
+                        ownerName = restoredProf.ownerName.ifBlank { localExt.ownerName },
+                        businessName = restoredProf.businessName.ifBlank { localExt.businessName },
+                        industry = restoredProf.businessCategories.ifBlank { localExt.industry },
+                        currencySymbol = restoredProf.currencySymbol.ifBlank { localExt.currencySymbol },
+                        taxRatePercent = if (restoredProf.taxRatePercent > 0.0) restoredProf.taxRatePercent else localExt.taxRatePercent,
+                        subscriptionTier = resolvedTier,
+                        subscriptionExpiresAtMillis = restoredProf.subscriptionExpiresAtMillis.takeIf { it > 0L } ?: localExt.subscriptionExpiresAtMillis,
+                        grantedByAdminEmail = restoredProf.grantedByAdminEmail.ifBlank { localExt.grantedByAdminEmail },
+                        email = restoredProf.email.ifBlank { localExt.email },
+                        photoUrl = restoredProf.photoUrl.ifBlank { localExt.photoUrl }
+                    )
+                    val shouldMarkDone = localSetupDone ||
+                        summary.workspaces > 0 ||
+                        summary.transactions > 0 ||
+                        (restoredProf.businessName.isNotBlank() && restoredProf.businessName != "My Business")
+                    preferences.saveExtendedProfile(currentUserId, merged, markSetupDone = shouldMarkDone)
+                }
+                if (!silent) {
+                    _statusBanner.value = "Restored ${summary.workspaces} workspaces, ${summary.wallets} wallets, ${summary.transactions} ledger entries & ${summary.chatMessages} Fin AI messages."
+                }
+            }.onFailure {
+                if (!silent) {
+                    _statusBanner.value = "Cloud history unavailable right now; local offline data remains active."
+                }
+            }
+        } finally {
+            _isRestoringHistory.value = false
+        }
+    }
+
+    fun buildFullHistoryJsonBackup(): String {
+        val state = workspaceState.value
+        val root = JSONObject()
+        root.put("exportedAtMillis", System.currentTimeMillis())
+        root.put("ownerName", state.extendedProfile.ownerName)
+        root.put("businessName", state.profile.businessName)
+        root.put("currencySymbol", state.profile.currencySymbol)
+        root.put("subscriptionTier", state.effectiveTier().name)
+
+        root.put("workspaces", JSONArray().apply {
+            state.workspaces.forEach { ws ->
+                put(JSONObject().apply {
+                    put("id", ws.id)
+                    put("name", ws.name)
+                    put("kind", ws.workspaceKind)
+                    put("categories", ws.categories)
+                })
+            }
+        })
+        root.put("wallets", JSONArray().apply {
+            state.wallets.forEach { w ->
+                put(JSONObject().apply {
+                    put("id", w.id)
+                    put("workspaceId", w.workspaceId)
+                    put("name", w.name)
+                    put("type", w.walletType)
+                    put("countryCode", w.countryCode)
+                    put("currencyCode", w.currencyCode)
+                    put("openingCapital", w.openingCapital)
+                    put("closingCycleDays", w.closingCycleDays)
+                })
+            }
+        })
+        root.put("transactions", JSONArray().apply {
+            state.transactions.forEach { tx ->
+                put(JSONObject().apply {
+                    put("id", tx.id)
+                    put("walletId", tx.walletId)
+                    put("title", tx.title)
+                    put("type", tx.txType)
+                    put("category", tx.category)
+                    put("amount", tx.amount)
+                    put("status", tx.status)
+                    put("counterparty", tx.counterparty)
+                    put("notes", tx.notes)
+                })
+            }
+        })
+        root.put("products", JSONArray().apply {
+            state.products.forEach { p ->
+                put(JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("sku", p.sku)
+                    put("category", p.category)
+                    put("costPrice", p.costPrice)
+                    put("sellPrice", p.sellPrice)
+                    put("stockQty", p.stockQty)
+                })
+            }
+        })
+        root.put("customers", JSONArray().apply {
+            state.customers.forEach { c ->
+                put(JSONObject().apply {
+                    put("id", c.id)
+                    put("name", c.name)
+                    put("email", c.email)
+                    put("phone", c.phone)
+                    put("loyaltyPoints", c.loyaltyPoints)
+                })
+            }
+        })
+        root.put("chatMessages", JSONArray().apply {
+            _chatMessages.value.forEach { m ->
+                put(JSONObject().apply {
+                    put("id", m.id)
+                    put("isUser", m.isUser)
+                    put("roleLabel", m.roleLabel)
+                    put("text", m.text)
+                })
+            }
+        })
+        return root.toString(2)
+    }
+
     fun syncNow() {
         viewModelScope.launch {
             val res = repository.syncPendingOfflineRecords(currentUserId)
+            restoreUserDataAndHistory(silent = true)
             refreshSubscriptionGrantInternal()
-            val supa = supabaseMirror.checkHealth()
+            val health = supabaseMirror.checkHealth()
             res.onSuccess { count ->
-                val supaNote = supa.getOrNull()?.let { " | $it" } ?: ""
-                _statusBanner.value = "Synced $count local items & checked subscription$supaNote"
+                val note = health.getOrNull()?.let { " | $it" } ?: ""
+                _statusBanner.value = "Synced $count items, restored history & checked subscription$note"
             }.onFailure {
                 _statusBanner.value = "Offline mode: changes safely cached locally"
             }

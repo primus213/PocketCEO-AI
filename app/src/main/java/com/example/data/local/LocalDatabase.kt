@@ -475,6 +475,17 @@ data class CachedAlertEntity(
     val syncPending: Boolean = false
 )
 
+@Entity(tableName = "cached_chat_messages")
+data class CachedChatMessageEntity(
+    @PrimaryKey val id: String,
+    val userId: String,
+    val isUser: Boolean,
+    val roleLabel: String,
+    val text: String,
+    val createdAtMillis: Long,
+    val syncPending: Boolean = false
+)
+
 @Dao
 interface PocketDao {
     // Workspaces
@@ -612,6 +623,28 @@ interface PocketDao {
 
     @Query("UPDATE cached_alerts SET readFlag = 1, syncPending = :syncPending WHERE id = :id AND userId = :userId")
     suspend fun markAlertRead(userId: String, id: String, syncPending: Boolean)
+
+    // Chat Messages History
+    @Query("SELECT * FROM cached_chat_messages WHERE userId = :userId ORDER BY createdAtMillis ASC")
+    fun observeChatMessages(userId: String): Flow<List<CachedChatMessageEntity>>
+
+    @Query("SELECT * FROM cached_chat_messages WHERE userId = :userId AND syncPending = 1")
+    suspend fun getPendingChatMessages(userId: String): List<CachedChatMessageEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChatMessages(items: List<CachedChatMessageEntity>)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChatMessage(item: CachedChatMessageEntity)
+
+    @Query("UPDATE cached_chat_messages SET text = :text, syncPending = :syncPending WHERE id = :id AND userId = :userId")
+    suspend fun updateChatMessageText(userId: String, id: String, text: String, syncPending: Boolean)
+
+    @Query("DELETE FROM cached_chat_messages WHERE userId = :userId AND syncPending = 0")
+    suspend fun clearSyncedChatMessages(userId: String)
+
+    @Query("DELETE FROM cached_chat_messages WHERE userId = :userId")
+    suspend fun deleteAllChatMessagesForUser(userId: String)
 }
 
 @Database(
@@ -623,9 +656,10 @@ interface PocketDao {
         CachedProductEntity::class,
         CachedCustomerEntity::class,
         CachedEmployeeEntity::class,
-        CachedAlertEntity::class
+        CachedAlertEntity::class,
+        CachedChatMessageEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -694,6 +728,24 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_chat_messages (
+                        id TEXT NOT NULL PRIMARY KEY,
+                        userId TEXT NOT NULL,
+                        isUser INTEGER NOT NULL,
+                        roleLabel TEXT NOT NULL,
+                        text TEXT NOT NULL,
+                        createdAtMillis INTEGER NOT NULL,
+                        syncPending INTEGER NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getInstance(context: Context): AppDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -701,7 +753,7 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "pocketceo_offline.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

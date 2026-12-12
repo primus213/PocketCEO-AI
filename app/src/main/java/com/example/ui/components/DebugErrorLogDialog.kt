@@ -276,7 +276,7 @@ fun DebugErrorLogDialog(
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace)
                         )
                         Text(
-                            text = "Firebase: ${if (env.firebaseInitialized) "Ready" else "Not Bundled"} | WebClientID: ${if (env.hasGoogleClientId) "Yes" else "No"} | SupabaseKey: ${if (env.supabaseConfigured) "Yes" else "No"}",
+                            text = "Cloud Sync: ${if (env.firebaseInitialized) "Ready" else "Offline"} | Google Auth: ${if (env.hasGoogleClientId) "Yes" else "No"} | Email Auth: ${if (env.supabaseConfigured) "Yes" else "No"}",
                             style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
                             color = if (env.firebaseInitialized) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.tertiary
                         )

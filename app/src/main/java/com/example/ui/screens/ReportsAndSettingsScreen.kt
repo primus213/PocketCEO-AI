@@ -27,8 +27,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.HelpOutline
 import androidx.compose.material.icons.rounded.Language
@@ -40,6 +42,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -65,6 +68,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.model.SUPER_ADMIN_EMAIL
 import com.example.data.model.SubscriptionTier
 import com.example.data.model.TxType
+import com.example.data.repository.RestoreHistorySummary
 import com.example.security.BiometricLockHelper
 import com.example.security.CsvExportHelper
 import com.example.ui.components.GlassCard
@@ -84,6 +88,10 @@ fun ReportsAndSettingsScreen(
     notificationsEnabled: Boolean,
     selectedLanguageCode: String,
     selectedCountryCode: String,
+    isRestoringHistory: Boolean = false,
+    lastRestoreSummary: RestoreHistorySummary? = null,
+    onRestoreHistoryNow: () -> Unit = {},
+    onExportFullBackupJson: () -> String = { "{}" },
     onSelectTheme: (ThemePreference) -> Unit,
     onToggleBiometric: (Boolean) -> Unit,
     onToggleNotifications: (Boolean) -> Unit,
@@ -176,6 +184,9 @@ fun ReportsAndSettingsScreen(
                     ReportLine("Gross Revenue", "$cur${formatNum(k.annualRevenue)}")
                     ReportLine("Operating Expenses", "$cur${formatNum(k.totalExpenses)}")
                     ReportLine("Net Profit", "$cur${formatNum(k.netProfit)}")
+                    ReportLine("Net Margin", "${formatNum(k.grossMarginPercent)}%")
+                    ReportLine("Daily Burn Rate", "$cur${formatNum(k.dailyBurnRate)}/day")
+                    ReportLine("Estimated Cash Runway", "${k.cashRunwayDays} days")
                     ReportLine("Estimated Tax (${state.profile.taxRatePercent}%)", "$cur${formatNum(estimatedTax)}")
                     ReportLine("Inventory Asset Value", "$cur${formatNum(k.inventoryValue)}")
 
@@ -241,6 +252,80 @@ fun ReportsAndSettingsScreen(
                                 .testTag("export_csv_button")
                         ) {
                             Text("CSV")
+                        }
+                    }
+                }
+            }
+        }
+
+        // Cloud Data History Store, Restore & Full Backup Card
+        item {
+            GlassCard(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Account History, Restore & Backup",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Your workspaces, wallets, ledger records, CRM contacts, and Fin AI conversation history are saved automatically and restored whenever you sign in.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    val s = lastRestoreSummary
+                    if (s != null) {
+                        ReportLine(
+                            "Last Cloud Restore",
+                            "${s.workspaces} workspaces · ${s.wallets} wallets · ${s.transactions} entries · ${s.chatMessages} chats"
+                        )
+                    } else {
+                        ReportLine(
+                            "Active Local Cache",
+                            "${state.workspaces.size} workspaces · ${state.wallets.size} wallets · ${state.transactions.size} entries"
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = onRestoreHistoryNow,
+                            enabled = !isRestoringHistory,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("restore_history_button")
+                        ) {
+                            if (isRestoringHistory) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(17.dp))
+                            }
+                            Spacer(Modifier.width(6.dp))
+                            Text(if (isRestoringHistory) "Restoring..." else "Restore History")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                val json = onExportFullBackupJson()
+                                CsvExportHelper.shareJsonBackup(
+                                    context = context,
+                                    businessName = state.profile.businessName,
+                                    jsonContent = json
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("export_full_backup_button")
+                        ) {
+                            Icon(Icons.Rounded.FileDownload, contentDescription = null, modifier = Modifier.size(17.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("JSON Backup")
                         }
                     }
                 }
@@ -638,7 +723,7 @@ fun ReportsAndSettingsScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "PocketCEO AI protects your financial ledger using Google Sign-In & Supabase Auth isolation, Firebase App Check, TLS encryption, and local SQLite persistence.",
+                        text = "PocketCEO AI protects your financial ledger and chat history using Google Sign-In and Email account isolation, encrypted HTTPS/TLS channels, and protected offline device caching.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(

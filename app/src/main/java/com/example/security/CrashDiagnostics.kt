@@ -237,7 +237,7 @@ object CrashDiagnosticLogger {
             appendLine("PocketCEO AI Diagnostic & Debug Symbol Report")
             appendLine("App: ${status.applicationId} v${status.versionName} (${status.versionCode}) [${status.buildType}]")
             appendLine("Device: ${status.deviceModel} | Android ${status.androidVersion} | ABIs: ${status.abis}")
-            appendLine("Firebase Initialized: ${status.firebaseInitialized} | Web Client ID: ${status.hasGoogleClientId} | Supabase Key: ${status.supabaseConfigured}")
+            appendLine("Cloud Sync Ready: ${status.firebaseInitialized} | Google Auth Ready: ${status.hasGoogleClientId} | Email Auth Ready: ${status.supabaseConfigured}")
             appendLine("==================================================")
             _logs.value.forEach { entry ->
                 appendLine("[${entry.timestamp}] [${entry.severity.name}] ${entry.tag}: ${entry.message}")

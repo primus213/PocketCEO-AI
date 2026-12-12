@@ -44,7 +44,7 @@ class SupabaseAuthService {
         withContext(Dispatchers.IO) {
             if (!isConfigured()) {
                 return@withContext SupabaseAuthResult.Error(
-                    "Supabase Email Auth requires SUPABASE_PUBLISHABLE_KEY in the AI Studio Secrets panel."
+                    "Email sign-in service is temporarily unavailable on this build. Please use Google Sign-In or contact support."
                 )
             }
             val trimmedEmail = email.trim()
@@ -81,7 +81,7 @@ class SupabaseAuthService {
                     val userEmail = user?.optString("email").orEmpty().ifBlank { trimmedEmail }
                     val metaName = user?.optJSONObject("user_metadata")?.optString("full_name").orEmpty()
                     if (token.isBlank() || uid.isBlank()) {
-                        return@withContext SupabaseAuthResult.Error("Incomplete session returned by Supabase Auth.")
+                        return@withContext SupabaseAuthResult.Error("Incomplete session returned by Email Sign-In.")
                     }
                     SupabaseAuthResult.Authenticated(
                         SupabaseUserSession(
@@ -95,7 +95,7 @@ class SupabaseAuthService {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                SupabaseAuthResult.Error(e.localizedMessage ?: "Network error contacting Supabase Auth.")
+                SupabaseAuthResult.Error(e.localizedMessage ?: "Network error contacting Email Sign-In service.")
             }
         }
 
@@ -107,7 +107,7 @@ class SupabaseAuthService {
     ): SupabaseAuthResult = withContext(Dispatchers.IO) {
         if (!isConfigured()) {
             return@withContext SupabaseAuthResult.Error(
-                "Supabase Email Sign-Up requires SUPABASE_PUBLISHABLE_KEY in the AI Studio Secrets panel."
+                "Email registration is temporarily unavailable on this build. Please use Google Sign-In."
             )
         }
         val trimmedEmail = email.trim()
@@ -165,7 +165,7 @@ class SupabaseAuthService {
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            SupabaseAuthResult.Error(e.localizedMessage ?: "Network error contacting Supabase Auth.")
+            SupabaseAuthResult.Error(e.localizedMessage ?: "Network error contacting Account Service.")
         }
     }
 }

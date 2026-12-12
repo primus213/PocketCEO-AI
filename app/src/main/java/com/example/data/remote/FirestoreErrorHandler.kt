@@ -3,6 +3,12 @@ package com.example.data.remote
 import android.util.Log
 import com.example.BuildConfig
 import com.example.data.model.BillingCycle
+import com.example.data.model.BusinessProfile
+import com.example.data.model.BusinessTransaction
+import com.example.data.model.ChatMessageRecord
+import com.example.data.model.CustomerRecord
+import com.example.data.model.EmployeeRecord
+import com.example.data.model.InventoryProduct
 import com.example.data.model.SUPER_ADMIN_EMAIL
 import com.example.data.model.SubscriptionGrant
 import com.example.data.model.SubscriptionTier
@@ -93,7 +99,7 @@ class SupabaseMirrorClient {
     suspend fun checkHealth(): Result<String> = withContext(Dispatchers.IO) {
         if (!isConfigured()) {
             return@withContext Result.failure(
-                IllegalStateException("Supabase publishable key not configured in Secrets panel.")
+                IllegalStateException("Cloud backup channel offline.")
             )
         }
         try {
@@ -105,15 +111,15 @@ class SupabaseMirrorClient {
                 .build()
             client.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
-                    Result.success("Supabase endpoint reachable (HTTP ${resp.code})")
+                    Result.success("Cloud sync ready")
                 } else {
-                    Result.failure(IllegalStateException("Supabase responded HTTP ${resp.code}"))
+                    Result.failure(IllegalStateException("Cloud sync HTTP ${resp.code}"))
                 }
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Log.w("SupabaseMirror", "Supabase check failed", e)
+            Log.w("CloudMirror", "Health check failed", e)
             Result.failure(e)
         }
     }
@@ -330,6 +336,283 @@ class SupabaseMirrorClient {
         bearerToken = bearerToken
     )
 
+    suspend fun upsertChatMessage(
+        msg: ChatMessageRecord,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_chat_messages",
+        json = JSONObject().apply {
+            put("id", msg.id)
+            put("user_id", msg.userId)
+            put("is_user", msg.isUser)
+            put("role_label", msg.roleLabel)
+            put("text", msg.text)
+            put("created_at_millis", msg.createdAtMillis)
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun upsertCustomer(
+        cust: CustomerRecord,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_customers",
+        json = JSONObject().apply {
+            put("id", cust.id)
+            put("user_id", cust.userId)
+            put("name", cust.name)
+            put("email", cust.email)
+            put("phone", cust.phone)
+            put("loyalty_points", cust.loyaltyPoints)
+            put("total_spent", cust.totalSpent)
+            if (!cust.notes.isNullOrBlank()) put("notes", cust.notes)
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun upsertEmployee(
+        emp: EmployeeRecord,
+        bearerToken: String? = null
+    ): Result<Unit> = postJson(
+        table = "pocketceo_employees",
+        json = JSONObject().apply {
+            put("id", emp.id)
+            put("user_id", emp.userId)
+            put("name", emp.name)
+            put("role", emp.role)
+            put("salary_monthly", emp.salaryMonthly)
+            put("shift", emp.shift)
+            put("attendance_status", emp.attendanceStatus)
+            put("performance_score", emp.performanceScore)
+        },
+        upsert = true,
+        bearerToken = bearerToken
+    )
+
+    suspend fun deleteUserChatMessages(
+        userId: String,
+        bearerToken: String? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        if (!isConfigured() || userId.isBlank()) return@withContext Result.success(Unit)
+        try {
+            val authBearer = bearerToken?.takeIf { it.isNotBlank() } ?: BuildConfig.SUPABASE_PUBLISHABLE_KEY
+            val encodedUid = URLEncoder.encode(userId, "UTF-8")
+            val req = Request.Builder()
+                .url("${BuildConfig.SUPABASE_URL.trimEnd('/')}/rest/v1/pocketceo_chat_messages?user_id=eq.$encodedUid")
+                .header("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer $authBearer")
+                .delete()
+                .build()
+            client.newCall(req).execute().use { Result.success(Unit) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchProfile(userId: String, bearerToken: String? = null): BusinessProfile? {
+        val arr = getTableArray("pocketceo_profiles", userId, bearerToken)
+        if (arr.length() == 0) return null
+        val o = arr.optJSONObject(0) ?: return null
+        return BusinessProfile(
+            id = userId,
+            userId = userId,
+            ownerName = o.optString("owner_name"),
+            email = o.optString("email"),
+            businessName = o.optString("business_name", "My Business").ifBlank { "My Business" },
+            businessCategories = o.optString("industry"),
+            currencySymbol = o.optString("currency_symbol", "$").ifBlank { "$" },
+            taxRatePercent = o.optDouble("tax_rate_percent", 15.0),
+            subscriptionTier = o.optString("subscription_tier", SubscriptionTier.FREE.name)
+        )
+    }
+
+    suspend fun fetchWorkspaces(userId: String, bearerToken: String? = null): List<WorkspaceRecord> {
+        val arr = getTableArray("pocketceo_workspaces", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            WorkspaceRecord(
+                id = id,
+                userId = userId,
+                name = o.optString("name", "Workspace"),
+                workspaceKind = o.optString("workspace_kind", "DOMESTIC"),
+                categories = o.optString("categories"),
+                maxWallets = o.optInt("max_wallets", 2),
+                createdAtMillis = o.optLong("created_at_millis", System.currentTimeMillis())
+            )
+        }
+    }
+
+    suspend fun fetchWallets(userId: String, bearerToken: String? = null): List<WalletAccount> {
+        val arr = getTableArray("pocketceo_wallets", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            WalletAccount(
+                id = id,
+                userId = userId,
+                workspaceId = o.optString("workspace_id"),
+                name = o.optString("name", "Wallet"),
+                walletType = o.optString("wallet_type", "BUSINESS"),
+                countryCode = o.optString("country_code", "US"),
+                countryName = o.optString("country_name", "United States"),
+                currencyCode = o.optString("currency_code", "USD"),
+                currencySymbol = o.optString("currency_symbol", "$"),
+                openingCapital = o.optDouble("opening_capital", 0.0),
+                openingIncome = o.optDouble("opening_income", 0.0),
+                openingExpenses = o.optDouble("opening_expenses", 0.0),
+                targetReserve = o.optDouble("target_reserve", 0.0),
+                closingCycleDays = o.optInt("closing_cycle_days", 30),
+                cycleStartMillis = o.optLong("cycle_start_millis", System.currentTimeMillis())
+            )
+        }
+    }
+
+    suspend fun fetchWalletTodos(userId: String, bearerToken: String? = null): List<WalletTodoItem> {
+        val arr = getTableArray("pocketceo_wallet_todos", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            WalletTodoItem(
+                id = id,
+                userId = userId,
+                workspaceId = o.optString("workspace_id"),
+                walletId = o.optString("wallet_id"),
+                weekNumber = o.optInt("week_number", 1),
+                title = o.optString("title"),
+                suggestion = o.optString("suggestion"),
+                category = o.optString("category", "Finance"),
+                status = o.optString("status", "PENDING"),
+                createdAtMillis = o.optLong("created_at_millis", System.currentTimeMillis())
+            )
+        }
+    }
+
+    suspend fun fetchTransactions(userId: String, bearerToken: String? = null): List<BusinessTransaction> {
+        val arr = getTableArray("pocketceo_transactions", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            BusinessTransaction(
+                id = id,
+                userId = userId,
+                walletId = o.optString("wallet_id").takeIf { it.isNotBlank() && it != "null" },
+                title = o.optString("title"),
+                txType = o.optString("tx_type", "INCOME"),
+                category = o.optString("category", "General"),
+                amount = o.optDouble("amount", 0.0),
+                status = o.optString("status", "PAID"),
+                counterparty = o.optString("counterparty").takeIf { it.isNotBlank() && it != "null" },
+                notes = o.optString("notes").takeIf { it.isNotBlank() && it != "null" }
+            )
+        }
+    }
+
+    suspend fun fetchProducts(userId: String, bearerToken: String? = null): List<InventoryProduct> {
+        val arr = getTableArray("pocketceo_products", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            InventoryProduct(
+                id = id,
+                userId = userId,
+                name = o.optString("name"),
+                sku = o.optString("sku"),
+                category = o.optString("category", "General"),
+                supplier = o.optString("supplier"),
+                warehouse = o.optString("warehouse", "Main"),
+                costPrice = o.optDouble("cost_price", 0.0),
+                sellPrice = o.optDouble("sell_price", 0.0),
+                stockQty = o.optLong("stock_qty", 0L),
+                lowStockThreshold = o.optLong("low_stock_threshold", 5L)
+            )
+        }
+    }
+
+    suspend fun fetchCustomers(userId: String, bearerToken: String? = null): List<CustomerRecord> {
+        val arr = getTableArray("pocketceo_customers", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            CustomerRecord(
+                id = id,
+                userId = userId,
+                name = o.optString("name"),
+                email = o.optString("email"),
+                phone = o.optString("phone"),
+                loyaltyPoints = o.optLong("loyalty_points", 0L),
+                totalSpent = o.optDouble("total_spent", 0.0),
+                notes = o.optString("notes").takeIf { it.isNotBlank() && it != "null" }
+            )
+        }
+    }
+
+    suspend fun fetchEmployees(userId: String, bearerToken: String? = null): List<EmployeeRecord> {
+        val arr = getTableArray("pocketceo_employees", userId, bearerToken)
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            EmployeeRecord(
+                id = id,
+                userId = userId,
+                name = o.optString("name"),
+                role = o.optString("role"),
+                salaryMonthly = o.optDouble("salary_monthly", 0.0),
+                shift = o.optString("shift", "09:00 - 17:00"),
+                attendanceStatus = o.optString("attendance_status", "PRESENT"),
+                performanceScore = o.optLong("performance_score", 85L)
+            )
+        }
+    }
+
+    suspend fun fetchChatMessages(userId: String, bearerToken: String? = null): List<ChatMessageRecord> {
+        val arr = getTableArray("pocketceo_chat_messages", userId, bearerToken, order = "&order=created_at_millis.asc")
+        return (0 until arr.length()).mapNotNull { idx ->
+            val o = arr.optJSONObject(idx) ?: return@mapNotNull null
+            val id = o.optString("id").ifBlank { return@mapNotNull null }
+            ChatMessageRecord(
+                id = id,
+                userId = userId,
+                isUser = o.optBoolean("is_user", false),
+                roleLabel = o.optString("role_label", "Fin"),
+                text = o.optString("text"),
+                createdAtMillis = o.optLong("created_at_millis", System.currentTimeMillis())
+            )
+        }
+    }
+
+    private suspend fun getTableArray(
+        table: String,
+        userId: String,
+        bearerToken: String?,
+        order: String = ""
+    ): JSONArray = withContext(Dispatchers.IO) {
+        if (!isConfigured() || userId.isBlank()) return@withContext JSONArray()
+        try {
+            val authBearer = bearerToken?.takeIf { it.isNotBlank() } ?: BuildConfig.SUPABASE_PUBLISHABLE_KEY
+            val encodedUid = URLEncoder.encode(userId, "UTF-8")
+            val req = Request.Builder()
+                .url("${BuildConfig.SUPABASE_URL.trimEnd('/')}/rest/v1/$table?user_id=eq.$encodedUid$order")
+                .header("apikey", BuildConfig.SUPABASE_PUBLISHABLE_KEY)
+                .header("Authorization", "Bearer $authBearer")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use JSONArray()
+                val raw = resp.body?.string().orEmpty().trim()
+                if (raw.startsWith("[")) JSONArray(raw) else JSONArray()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            JSONArray()
+        }
+    }
+
     private suspend fun postJson(
         table: String,
         json: JSONObject,
@@ -352,7 +635,7 @@ class SupabaseMirrorClient {
                     if (resp.isSuccessful || resp.code == 404 || resp.code == 401 || resp.code == 403) {
                         Result.success(Unit)
                     } else {
-                        Result.failure(IllegalStateException("Supabase sync HTTP ${resp.code}"))
+                        Result.failure(IllegalStateException("Cloud sync HTTP ${resp.code}"))
                     }
                 }
             } catch (e: CancellationException) {

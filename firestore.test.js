@@ -181,7 +181,27 @@ test("Workspace, Wallet, WalletTodo, and Transaction CRUD enforces ownership", a
     })
   );
 
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("chat_messages").doc("msg_1").set({
+      userId: ALICE_UID,
+      isUser: false,
+      roleLabel: "Fin · AI CEO",
+      text: "[[PLAN|Growth|pending:Review margins]]",
+      createdAtMillis: Date.now() - 5000,
+      createdAt: created,
+      updatedAt: created,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("chat_messages").doc("msg_1").update({
+      text: "[[PLAN|Growth|done:Review margins]]",
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("workspaces").get());
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("wallets").get());
   await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("wallet_todos").get());
+  await assertFails(bobDb.collection("users").doc(ALICE_UID).collection("chat_messages").get());
 });

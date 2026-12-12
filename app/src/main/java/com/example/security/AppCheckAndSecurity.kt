@@ -371,6 +371,17 @@ object CsvExportHelper {
         shareFile(context, file, "application/pdf", "${tx.txType}: ${tx.title}", "Share ${tx.txType} PDF")
     }
 
+    fun shareJsonBackup(
+        context: Context,
+        businessName: String,
+        jsonContent: String
+    ) {
+        val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+        val file = File(exportDir, "pocketceo_full_backup.json")
+        file.writeText(jsonContent)
+        shareFile(context, file, "application/json", "$businessName — PocketCEO Full Backup", "Export Full JSON Backup")
+    }
+
     private fun shareFile(context: Context, file: File, mimeType: String, subject: String, chooserTitle: String) {
         val uri: Uri = FileProvider.getUriForFile(
             context,

@@ -1,8 +1,10 @@
 package com.example.data.ai
 
 import android.graphics.Bitmap
+import android.util.Base64
 import android.util.Log
 import com.example.BuildConfig
+import java.io.ByteArrayOutputStream
 import com.example.data.model.BusinessTransaction
 import com.example.data.model.TodoStatus
 import com.example.data.model.TxType
@@ -68,6 +70,15 @@ data class ExtractedReceipt(
     val notes: String
 )
 
+data class ExtractedProductLabel(
+    val name: String,
+    val sku: String,
+    val category: String,
+    val costPrice: Double,
+    val sellPrice: Double,
+    val notes: String
+)
+
 data class AiDraftedLedgerEntry(
     val title: String,
     val txType: TxType,
@@ -112,11 +123,8 @@ class FinAiRepository {
         return key.isNotBlank() && key != "YOUR_FIN_AI_API_KEY"
     }
 
-    fun activeEngineLabel(): String = buildString {
-        if (hasOwnApiKey()) append("Custom API Key + ")
-        append("PrexzyAI")
-        if (isFirebaseAvailable()) append(" + Cloud AI")
-    }
+    fun activeEngineLabel(): String =
+        if (hasOwnApiKey()) "Fin Executive Engine (Private API Key)" else "Fin Executive Engine"
 
     private fun createChatModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
@@ -418,7 +426,7 @@ class FinAiRepository {
             if (buf.isNotBlank()) return buf.toString()
         }
 
-        throw IllegalStateException("Unable to reach FIN_AI_API_KEY, PrexzyAI endpoints, or Cloud AI. Check connectivity or add FIN_AI_API_KEY in Secrets.")
+        throw IllegalStateException("Unable to reach Fin Executive Engine. Check internet connectivity or your configured AI API key.")
     }
 
     fun streamFinAdvice(
@@ -473,7 +481,7 @@ class FinAiRepository {
         }
 
         val err = IllegalStateException(
-            "Fin AI could not reach FIN_AI_API_KEY, PrexzyAI endpoints, or Cloud AI."
+            "Fin AI could not reach the executive engine right now. Please check connectivity and try again."
         )
         CrashDiagnosticLogger.recordWarning("FinAI", err.message ?: "AI unavailable", err)
         throw err
@@ -530,29 +538,204 @@ class FinAiRepository {
         )
     }
 
-    suspend fun extractReceiptFromBitmap(bitmap: Bitmap): ExtractedReceipt {
-        if (!isFirebaseAvailable()) {
-            throw IllegalStateException("Receipt vision scanning requires Firebase Cloud AI in this build.")
+    private fun encodeBitmapToJpegBase64(bitmap: Bitmap): String {
+        val maxDim = 1280
+        val w = bitmap.width.coerceAtLeast(1)
+        val h = bitmap.height.coerceAtLeast(1)
+        val scaled = if (w > maxDim || h > maxDim) {
+            val ratio = maxDim.toFloat() / maxOf(w, h).toFloat()
+            Bitmap.createScaledBitmap(
+                bitmap,
+                (w * ratio).toInt().coerceAtLeast(1),
+                (h * ratio).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            bitmap
         }
-        val prompt = content {
-            image(bitmap)
-            text("Extract the merchant name, total amount paid as a number, expense category, and a short summary from this receipt.")
-        }
-        val jsonStr = runWithFallback(primaryReceiptModel, fallbackReceiptModel) { model ->
-            val buf = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buf.append(chunk.text.orEmpty())
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    private suspend fun callOwnApiKeyVision(bitmap: Bitmap, instructionPrompt: String): String? =
+        withContext(Dispatchers.IO) {
+            val apiKey = BuildConfig.FIN_AI_API_KEY.trim()
+            if (apiKey.isBlank() || apiKey == "YOUR_FIN_AI_API_KEY") return@withContext null
+            try {
+                val base64Jpeg = encodeBitmapToJpegBase64(bitmap)
+                if (apiKey.startsWith("AIza")) {
+                    val parts = JSONArray().apply {
+                        put(JSONObject().put("text", instructionPrompt))
+                        put(JSONObject().put("inlineData", JSONObject().apply {
+                            put("mimeType", "image/jpeg")
+                            put("data", base64Jpeg)
+                        }))
+                    }
+                    val body = JSONObject().apply {
+                        put("contents", JSONArray().put(JSONObject().apply {
+                            put("role", "user")
+                            put("parts", parts)
+                        }))
+                        put("generationConfig", JSONObject().apply {
+                            put("responseMimeType", "application/json")
+                            put("temperature", 0.2)
+                        })
+                    }.toString()
+                    val req = Request.Builder()
+                        .url("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey")
+                        .post(body.toRequestBody("application/json".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            Log.w(TAG, "Own API vision HTTP ${resp.code}")
+                            return@use null
+                        }
+                        val json = JSONObject(resp.body?.string().orEmpty())
+                        json.optJSONArray("candidates")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("content")
+                            ?.optJSONArray("parts")
+                            ?.optJSONObject(0)
+                            ?.optString("text")
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                } else {
+                    val userContent = JSONArray().apply {
+                        put(JSONObject().put("type", "text").put("text", instructionPrompt))
+                        put(JSONObject().put("type", "image_url").put("image_url", JSONObject().apply {
+                            put("url", "data:image/jpeg;base64,$base64Jpeg")
+                        }))
+                    }
+                    val body = JSONObject().apply {
+                        put("model", "gpt-4o-mini")
+                        put("temperature", 0.2)
+                        put("response_format", JSONObject().put("type", "json_object"))
+                        put("messages", JSONArray().apply {
+                            put(JSONObject().put("role", "user").put("content", userContent))
+                        })
+                    }.toString()
+                    val req = Request.Builder()
+                        .url("https://api.openai.com/v1/chat/completions")
+                        .header("Authorization", "Bearer $apiKey")
+                        .post(body.toRequestBody("application/json".toMediaType()))
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
+                            Log.w(TAG, "Own API chat vision HTTP ${resp.code}")
+                            return@use null
+                        }
+                        val json = JSONObject(resp.body?.string().orEmpty())
+                        json.optJSONArray("choices")
+                            ?.optJSONObject(0)
+                            ?.optJSONObject("message")
+                            ?.optString("content")
+                            ?.takeIf { it.isNotBlank() }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Own API key vision failed", e)
+                null
             }
-            buf.toString()
         }
-        if (jsonStr.isBlank()) throw IllegalStateException("Could not extract receipt details.")
-        val obj = JSONObject(jsonStr)
-        return ExtractedReceipt(
-            merchant = obj.optString("merchant", "Receipt Vendor"),
-            totalAmount = obj.optDouble("totalAmount", 0.0).coerceAtLeast(0.0),
-            category = obj.optString("category", "Operations"),
-            notes = obj.optString("notes", "Scanned receipt")
-        )
+
+    suspend fun extractReceiptFromBitmap(bitmap: Bitmap): ExtractedReceipt {
+        val visionInstruction = """
+            Analyze this receipt or invoice photo and return ONLY valid JSON with these exact keys:
+            {"merchant":"vendor name","totalAmount":0.0,"category":"Operations or Inventory or Supplies or Travel or Utilities or Meals","notes":"short item summary"}
+        """.trimIndent()
+
+        // 1. Prioritize user's configured FIN_AI_API_KEY
+        val ownRaw = callOwnApiKeyVision(bitmap, visionInstruction)
+        val ownJson = ownRaw?.let { extractJsonObjectString(it) ?: it }
+        if (!ownJson.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(ownJson)
+                return ExtractedReceipt(
+                    merchant = obj.optString("merchant", "Receipt Vendor").ifBlank { "Receipt Vendor" },
+                    totalAmount = obj.optDouble("totalAmount", 0.0).coerceAtLeast(0.0),
+                    category = obj.optString("category", "Operations").ifBlank { "Operations" },
+                    notes = obj.optString("notes", "Scanned receipt").ifBlank { "Scanned receipt" }
+                )
+            }
+        }
+
+        // 2. Fall back to Cloud AI Vision if available
+        if (isFirebaseAvailable()) {
+            val prompt = content {
+                image(bitmap)
+                text("Extract the merchant name, total amount paid as a number, expense category, and a short summary from this receipt.")
+            }
+            val jsonStr = runWithFallback(primaryReceiptModel, fallbackReceiptModel) { model ->
+                val buf = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buf.append(chunk.text.orEmpty())
+                }
+                buf.toString()
+            }
+            if (jsonStr.isNotBlank()) {
+                val obj = JSONObject(jsonStr)
+                return ExtractedReceipt(
+                    merchant = obj.optString("merchant", "Receipt Vendor"),
+                    totalAmount = obj.optDouble("totalAmount", 0.0).coerceAtLeast(0.0),
+                    category = obj.optString("category", "Operations"),
+                    notes = obj.optString("notes", "Scanned receipt")
+                )
+            }
+        }
+
+        throw IllegalStateException("Receipt scanning could not complete. Check your AI API key or internet connection.")
+    }
+
+    suspend fun scanProductLabelFromBitmap(bitmap: Bitmap): ExtractedProductLabel {
+        val instruction = """
+            Inspect this product packaging, shelf tag, or barcode photo and return ONLY valid JSON:
+            {"name":"product name","sku":"barcode or SKU code","category":"product category","costPrice":0.0,"sellPrice":0.0,"notes":"short specs"}
+        """.trimIndent()
+
+        val ownRaw = callOwnApiKeyVision(bitmap, instruction)
+        val ownJson = ownRaw?.let { extractJsonObjectString(it) ?: it }
+        if (!ownJson.isNullOrBlank()) {
+            runCatching {
+                val obj = JSONObject(ownJson)
+                return ExtractedProductLabel(
+                    name = obj.optString("name", "Scanned Product").ifBlank { "Scanned Product" },
+                    sku = obj.optString("sku", "SKU-${System.currentTimeMillis() % 10000}").ifBlank { "SKU-${System.currentTimeMillis() % 10000}" },
+                    category = obj.optString("category", "General").ifBlank { "General" },
+                    costPrice = obj.optDouble("costPrice", 0.0).coerceAtLeast(0.0),
+                    sellPrice = obj.optDouble("sellPrice", 0.0).coerceAtLeast(0.0),
+                    notes = obj.optString("notes", "Scanned by Fin AI Vision")
+                )
+            }
+        }
+
+        if (isFirebaseAvailable()) {
+            val prompt = content {
+                image(bitmap)
+                text(instruction)
+            }
+            val raw = runWithFallback(primaryChatModel, fallbackChatModel) { model ->
+                val buf = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    buf.append(chunk.text.orEmpty())
+                }
+                buf.toString()
+            }
+            val jsonStr = extractJsonObjectString(raw) ?: raw
+            val obj = JSONObject(jsonStr)
+            return ExtractedProductLabel(
+                name = obj.optString("name", "Scanned Product"),
+                sku = obj.optString("sku", "SKU-${System.currentTimeMillis() % 10000}"),
+                category = obj.optString("category", "General"),
+                costPrice = obj.optDouble("costPrice", 0.0).coerceAtLeast(0.0),
+                sellPrice = obj.optDouble("sellPrice", 0.0).coerceAtLeast(0.0),
+                notes = obj.optString("notes", "Scanned by Fin AI Vision")
+            )
+        }
+
+        throw IllegalStateException("Product scanning requires your AI API key or internet connectivity.")
     }
 
     suspend fun generateWeeklyWalletTodos(

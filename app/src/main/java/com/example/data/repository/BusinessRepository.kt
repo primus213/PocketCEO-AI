@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.R
 import com.example.data.local.CachedAlertEntity
+import com.example.data.local.CachedChatMessageEntity
 import com.example.data.local.CachedCustomerEntity
 import com.example.data.local.CachedEmployeeEntity
 import com.example.data.local.CachedProductEntity
@@ -17,6 +18,7 @@ import com.example.data.model.BillingCycle
 import com.example.data.model.BusinessAlert
 import com.example.data.model.BusinessProfile
 import com.example.data.model.BusinessTransaction
+import com.example.data.model.ChatMessageRecord
 import com.example.data.model.CustomerRecord
 import com.example.data.model.EmployeeRecord
 import com.example.data.model.InventoryProduct
@@ -48,6 +50,21 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
+
+data class RestoreHistorySummary(
+    val workspaces: Int = 0,
+    val wallets: Int = 0,
+    val todos: Int = 0,
+    val transactions: Int = 0,
+    val products: Int = 0,
+    val customers: Int = 0,
+    val employees: Int = 0,
+    val chatMessages: Int = 0,
+    val restoredProfile: BusinessProfile? = null
+) {
+    fun totalRecordsRestored(): Int =
+        workspaces + wallets + todos + transactions + products + customers + employees + chatMessages
+}
 
 class BusinessRepository(
     private val db: FirebaseFirestore?,
@@ -84,7 +101,7 @@ class BusinessRepository(
     }
 
     private fun userDoc(uid: String) =
-        checkNotNull(db) { "Firestore unavailable" }.collection("users").document(uid)
+        checkNotNull(db) { "Cloud storage unavailable" }.collection("users").document(uid)
 
     fun observeProfile(userId: String): Flow<BusinessProfile?> =
         if (!isFirebaseUserActive(userId)) {
@@ -767,6 +784,129 @@ class BusinessRepository(
             }
         }
 
+    // --- Chat Messages History ---
+    fun observeChatMessages(userId: String): Flow<List<ChatMessageRecord>> =
+        if (!isFirebaseUserActive(userId)) {
+            observeOfflineChatMessages(userId)
+        } else {
+            userDoc(userId).collection("chat_messages")
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(ChatMessageRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.createdAtMillis }
+                }
+                .onEach { remoteList ->
+                    dao.clearSyncedChatMessages(userId)
+                    dao.upsertChatMessages(
+                        remoteList.map { m ->
+                            CachedChatMessageEntity(
+                                id = m.id,
+                                userId = userId,
+                                isUser = m.isUser,
+                                roleLabel = m.roleLabel,
+                                text = m.text,
+                                createdAtMillis = m.createdAtMillis,
+                                syncPending = false
+                            )
+                        }
+                    )
+                }
+        }
+
+    fun observeOfflineChatMessages(userId: String): Flow<List<ChatMessageRecord>> =
+        dao.observeChatMessages(userId).map { list ->
+            list.map {
+                ChatMessageRecord(
+                    id = it.id,
+                    userId = it.userId,
+                    isUser = it.isUser,
+                    roleLabel = it.roleLabel,
+                    text = it.text,
+                    createdAtMillis = it.createdAtMillis
+                )
+            }
+        }
+
+    suspend fun saveChatMessage(userId: String, msg: ChatMessageRecord): Result<ChatMessageRecord> {
+        val docId = msg.id.ifBlank { UUID.randomUUID().toString().replace("-", "").take(24) }
+        val clean = msg.copy(id = docId, userId = userId)
+        dao.upsertChatMessage(
+            CachedChatMessageEntity(
+                id = docId,
+                userId = userId,
+                isUser = clean.isUser,
+                roleLabel = clean.roleLabel,
+                text = clean.text,
+                createdAtMillis = clean.createdAtMillis,
+                syncPending = true
+            )
+        )
+        return try {
+            requireActiveSession(userId)
+            if (isFirebaseUserActive(userId)) {
+                userDoc(userId).collection("chat_messages").document(docId).set(clean.toCreateMap()).await()
+            }
+            supabaseMirror.upsertChatMessage(clean, supabaseTokenProvider())
+            dao.upsertChatMessage(
+                CachedChatMessageEntity(
+                    id = docId,
+                    userId = userId,
+                    isUser = clean.isUser,
+                    roleLabel = clean.roleLabel,
+                    text = clean.text,
+                    createdAtMillis = clean.createdAtMillis,
+                    syncPending = false
+                )
+            )
+            Result.success(clean)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, "users/$userId/chat_messages/$docId")
+            Result.success(clean)
+        }
+    }
+
+    suspend fun updateChatMessageText(userId: String, messageId: String, newText: String): Result<Unit> {
+        val cleanText = newText.trim().take(15_000)
+        return try {
+            requireActiveSession(userId)
+            dao.updateChatMessageText(userId, messageId, cleanText, syncPending = !isFirebaseUserActive(userId))
+            if (isFirebaseUserActive(userId)) {
+                userDoc(userId).collection("chat_messages").document(messageId)
+                    .update(mapOf("text" to cleanText, "updatedAt" to FieldValue.serverTimestamp()))
+                    .await()
+            }
+            val token = supabaseTokenProvider()
+            supabaseMirror.upsertChatMessage(
+                ChatMessageRecord(id = messageId, userId = userId, isUser = false, roleLabel = "Fin", text = cleanText),
+                token
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, "users/$userId/chat_messages/$messageId")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun clearChatMessages(userId: String): Result<Unit> {
+        return try {
+            dao.deleteAllChatMessagesForUser(userId)
+            if (isFirebaseUserActive(userId)) {
+                val snap = userDoc(userId).collection("chat_messages").get().await()
+                snap.documents.forEach { it.reference.delete().await() }
+            }
+            supabaseMirror.deleteUserChatMessages(userId, supabaseTokenProvider())
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
     suspend fun ensureProfile(
         userId: String,
         businessName: String,
@@ -1019,6 +1159,21 @@ class BusinessRepository(
             if (isFirebaseUserActive(userId)) {
                 userDoc(userId).collection("customers").document(docId).set(clean.toCreateMap()).await()
             }
+            supabaseMirror.upsertCustomer(clean.copy(id = docId), supabaseTokenProvider())
+            dao.upsertCustomer(
+                CachedCustomerEntity(
+                    id = docId,
+                    userId = userId,
+                    name = clean.name,
+                    email = clean.email,
+                    phone = clean.phone,
+                    loyaltyPoints = clean.loyaltyPoints,
+                    totalSpent = clean.totalSpent,
+                    notes = clean.notes,
+                    createdAtMillis = System.currentTimeMillis(),
+                    syncPending = false
+                )
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1051,6 +1206,21 @@ class BusinessRepository(
             if (isFirebaseUserActive(userId)) {
                 userDoc(userId).collection("employees").document(docId).set(clean.toCreateMap()).await()
             }
+            supabaseMirror.upsertEmployee(clean.copy(id = docId), supabaseTokenProvider())
+            dao.upsertEmployee(
+                CachedEmployeeEntity(
+                    id = docId,
+                    userId = userId,
+                    name = clean.name,
+                    role = clean.role,
+                    salaryMonthly = clean.salaryMonthly,
+                    shift = clean.shift,
+                    attendanceStatus = clean.attendanceStatus,
+                    performanceScore = clean.performanceScore,
+                    createdAtMillis = System.currentTimeMillis(),
+                    syncPending = false
+                )
+            )
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1300,11 +1470,272 @@ class BusinessRepository(
                     syncedCount++
                 }
             }
+            dao.getPendingChatMessages(userId).forEach { entity ->
+                val chatMsg = ChatMessageRecord(
+                    id = entity.id,
+                    userId = userId,
+                    isUser = entity.isUser,
+                    roleLabel = entity.roleLabel,
+                    text = entity.text,
+                    createdAtMillis = entity.createdAtMillis
+                )
+                if (fbActive) {
+                    userDoc(userId).collection("chat_messages").document(entity.id).set(chatMsg.toCreateMap()).await()
+                }
+                supabaseMirror.upsertChatMessage(chatMsg, token)
+                dao.upsertChatMessage(entity.copy(syncPending = false))
+                syncedCount++
+            }
             Result.success(syncedCount)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Log.w("BusinessRepo", "Pending offline sync paused", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Pulls all remote records (profile, workspaces, wallets, todos, ledger entries, inventory,
+     * CRM, staff, and AI chat history) across available cloud channels into local persistence.
+     */
+    suspend fun restoreAllUserHistoryFromCloud(userId: String): Result<RestoreHistorySummary> {
+        return try {
+            val token = supabaseTokenProvider()
+            val fbActive = isFirebaseUserActive(userId)
+
+            var restoredProfile: BusinessProfile? = null
+            val wsMap = linkedMapOf<String, WorkspaceRecord>()
+            val walMap = linkedMapOf<String, WalletAccount>()
+            val todoMap = linkedMapOf<String, WalletTodoItem>()
+            val txMap = linkedMapOf<String, BusinessTransaction>()
+            val prodMap = linkedMapOf<String, InventoryProduct>()
+            val custMap = linkedMapOf<String, CustomerRecord>()
+            val empMap = linkedMapOf<String, EmployeeRecord>()
+            val chatMap = linkedMapOf<String, ChatMessageRecord>()
+
+            if (fbActive) {
+                restoredProfile = userDoc(userId).get().await()
+                    .takeIf { it.exists() }
+                    ?.toObject(BusinessProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+
+                userDoc(userId).collection("workspaces").get().await()
+                    .toObjects(WorkspaceRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { wsMap[it.id] = it }
+
+                userDoc(userId).collection("wallets").get().await()
+                    .toObjects(WalletAccount::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { walMap[it.id] = it }
+
+                userDoc(userId).collection("wallet_todos").get().await()
+                    .toObjects(WalletTodoItem::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { todoMap[it.id] = it }
+
+                userDoc(userId).collection("transactions").get().await()
+                    .toObjects(BusinessTransaction::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { txMap[it.id] = it }
+
+                userDoc(userId).collection("products").get().await()
+                    .toObjects(InventoryProduct::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { prodMap[it.id] = it }
+
+                userDoc(userId).collection("customers").get().await()
+                    .toObjects(CustomerRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { custMap[it.id] = it }
+
+                userDoc(userId).collection("employees").get().await()
+                    .toObjects(EmployeeRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { empMap[it.id] = it }
+
+                userDoc(userId).collection("chat_messages").get().await()
+                    .toObjects(ChatMessageRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    .forEach { chatMap[it.id] = it }
+            }
+
+            if (supabaseMirror.isConfigured()) {
+                if (restoredProfile == null) {
+                    restoredProfile = supabaseMirror.fetchProfile(userId, token)
+                }
+                supabaseMirror.fetchWorkspaces(userId, token).forEach { wsMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchWallets(userId, token).forEach { walMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchWalletTodos(userId, token).forEach { todoMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchTransactions(userId, token).forEach { txMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchProducts(userId, token).forEach { prodMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchCustomers(userId, token).forEach { custMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchEmployees(userId, token).forEach { empMap.putIfAbsent(it.id, it) }
+                supabaseMirror.fetchChatMessages(userId, token).forEach { chatMap.putIfAbsent(it.id, it) }
+            }
+
+            if (wsMap.isNotEmpty()) {
+                dao.upsertWorkspaces(
+                    wsMap.values.map { ws ->
+                        CachedWorkspaceEntity(
+                            id = ws.id,
+                            userId = userId,
+                            name = ws.name,
+                            workspaceKind = ws.workspaceKind,
+                            categories = ws.categories,
+                            maxWallets = ws.maxWallets,
+                            createdAtMillis = ws.createdAt?.toDate()?.time ?: ws.createdAtMillis,
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (walMap.isNotEmpty()) {
+                dao.upsertWallets(
+                    walMap.values.map { w ->
+                        CachedWalletEntity(
+                            id = w.id,
+                            userId = userId,
+                            workspaceId = w.workspaceId,
+                            name = w.name,
+                            walletType = w.walletType,
+                            countryCode = w.countryCode,
+                            countryName = w.countryName,
+                            currencyCode = w.currencyCode,
+                            currencySymbol = w.currencySymbol,
+                            openingCapital = w.openingCapital,
+                            openingIncome = w.openingIncome,
+                            openingExpenses = w.openingExpenses,
+                            targetReserve = w.targetReserve,
+                            closingCycleDays = w.closingCycleDays,
+                            cycleStartMillis = w.cycleStartMillis,
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (todoMap.isNotEmpty()) {
+                dao.upsertWalletTodos(
+                    todoMap.values.map { t ->
+                        CachedWalletTodoEntity(
+                            id = t.id,
+                            userId = userId,
+                            workspaceId = t.workspaceId,
+                            walletId = t.walletId,
+                            weekNumber = t.weekNumber,
+                            title = t.title,
+                            suggestion = t.suggestion,
+                            category = t.category,
+                            status = t.status,
+                            createdAtMillis = t.createdAt?.toDate()?.time ?: t.createdAtMillis,
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (txMap.isNotEmpty()) {
+                dao.upsertTransactions(
+                    txMap.values.map { tx ->
+                        CachedTransactionEntity(
+                            id = tx.id,
+                            userId = userId,
+                            walletId = tx.walletId,
+                            title = tx.title,
+                            txType = tx.txType,
+                            category = tx.category,
+                            amount = tx.amount,
+                            status = tx.status,
+                            counterparty = tx.counterparty,
+                            notes = tx.notes,
+                            dueDateMillis = tx.dueDateMillis,
+                            createdAtMillis = tx.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (prodMap.isNotEmpty()) {
+                dao.upsertProducts(
+                    prodMap.values.map { p ->
+                        CachedProductEntity(
+                            id = p.id,
+                            userId = userId,
+                            name = p.name,
+                            sku = p.sku,
+                            category = p.category,
+                            supplier = p.supplier,
+                            warehouse = p.warehouse,
+                            costPrice = p.costPrice,
+                            sellPrice = p.sellPrice,
+                            stockQty = p.stockQty,
+                            lowStockThreshold = p.lowStockThreshold,
+                            createdAtMillis = p.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (custMap.isNotEmpty()) {
+                dao.upsertCustomers(
+                    custMap.values.map { c ->
+                        CachedCustomerEntity(
+                            id = c.id,
+                            userId = userId,
+                            name = c.name,
+                            email = c.email,
+                            phone = c.phone,
+                            loyaltyPoints = c.loyaltyPoints,
+                            totalSpent = c.totalSpent,
+                            notes = c.notes,
+                            createdAtMillis = c.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (empMap.isNotEmpty()) {
+                dao.upsertEmployees(
+                    empMap.values.map { e ->
+                        CachedEmployeeEntity(
+                            id = e.id,
+                            userId = userId,
+                            name = e.name,
+                            role = e.role,
+                            salaryMonthly = e.salaryMonthly,
+                            shift = e.shift,
+                            attendanceStatus = e.attendanceStatus,
+                            performanceScore = e.performanceScore,
+                            createdAtMillis = e.createdAt?.toDate()?.time ?: System.currentTimeMillis(),
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+            if (chatMap.isNotEmpty()) {
+                dao.upsertChatMessages(
+                    chatMap.values.map { m ->
+                        CachedChatMessageEntity(
+                            id = m.id,
+                            userId = userId,
+                            isUser = m.isUser,
+                            roleLabel = m.roleLabel,
+                            text = m.text,
+                            createdAtMillis = m.createdAtMillis,
+                            syncPending = false
+                        )
+                    }
+                )
+            }
+
+            Result.success(
+                RestoreHistorySummary(
+                    workspaces = wsMap.size,
+                    wallets = walMap.size,
+                    todos = todoMap.size,
+                    transactions = txMap.size,
+                    products = prodMap.size,
+                    customers = custMap.size,
+                    employees = empMap.size,
+                    chatMessages = chatMap.size,
+                    restoredProfile = restoredProfile
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("BusinessRepo", "History restore paused", e)
             Result.failure(e)
         }
     }

@@ -60,12 +60,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.data.ai.AiDraftedLedgerEntry
+import com.example.data.model.BusinessTransaction
 import com.example.data.model.InventoryProduct
 import com.example.data.model.TxStatus
 import com.example.data.model.TxType
 import com.example.security.CsvExportHelper
 import com.example.ui.components.GlassCard
 import com.example.ui.viewmodel.PocketCeoViewModel.Companion.formatNum
+import com.example.ui.viewmodel.ProductScanUiState
 import com.example.ui.viewmodel.ReceiptScanUiState
 import com.example.ui.viewmodel.WorkspaceUiState
 
@@ -75,11 +77,15 @@ fun OperationsScreen(
     state: WorkspaceUiState,
     initialTab: Int,
     receiptScanState: ReceiptScanUiState,
+    productScanState: ProductScanUiState = ProductScanUiState.Idle,
     isDraftingLedger: Boolean,
     onDraftLedgerWithAi: (prompt: String, onResult: (AiDraftedLedgerEntry) -> Unit) -> Unit,
     onCheckExportQuota: (formatLabel: String) -> Boolean,
     onScanReceipt: (android.graphics.Bitmap) -> Unit,
     onResetReceiptScan: () -> Unit,
+    onScanProductLabel: (android.graphics.Bitmap) -> Unit = {},
+    onResetProductScan: () -> Unit = {},
+    onAskFinInvoiceFollowUp: (BusinessTransaction) -> Unit = {},
     onRecordTransaction: (String, TxType, String, Double, TxStatus, String?, String?) -> Unit,
     onMarkTxPaid: (String) -> Unit,
     onAddProduct: (String, String, String, String, String, Double, Double, Long, Long) -> Unit,
@@ -96,6 +102,12 @@ fun OperationsScreen(
     var prefillCounterparty by remember { mutableStateOf("") }
     var prefillNotes by remember { mutableStateOf("") }
     var prefillType by remember { mutableStateOf(TxType.EXPENSE) }
+
+    var prefillProdName by remember { mutableStateOf("") }
+    var prefillProdSku by remember { mutableStateOf("") }
+    var prefillProdCategory by remember { mutableStateOf("General") }
+    var prefillProdCost by remember { mutableStateOf("") }
+    var prefillProdSell by remember { mutableStateOf("") }
 
     val context = LocalContext.current
     val photoPicker = rememberLauncherForActivityResult(
@@ -116,6 +128,24 @@ fun OperationsScreen(
         }
     }
 
+    val productLabelPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                @Suppress("DEPRECATION")
+                val bitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    ImageDecoder.decodeBitmap(ImageDecoder.createSource(context.contentResolver, uri))
+                } else {
+                    MediaStore.Images.Media.getBitmap(context.contentResolver, uri)
+                }
+                onScanProductLabel(bitmap)
+            } catch (_: Exception) {
+                onResetProductScan()
+            }
+        }
+    }
+
     LaunchedEffect(receiptScanState) {
         if (receiptScanState is ReceiptScanUiState.Extracted) {
             prefillTitle = receiptScanState.receipt.merchant
@@ -126,6 +156,18 @@ fun OperationsScreen(
             prefillType = TxType.EXPENSE
             showAddTxDialog = true
             onResetReceiptScan()
+        }
+    }
+
+    LaunchedEffect(productScanState) {
+        if (productScanState is ProductScanUiState.Extracted) {
+            prefillProdName = productScanState.label.name
+            prefillProdSku = productScanState.label.sku
+            prefillProdCategory = productScanState.label.category
+            prefillProdCost = if (productScanState.label.costPrice > 0.0) productScanState.label.costPrice.toString() else ""
+            prefillProdSell = if (productScanState.label.sellPrice > 0.0) productScanState.label.sellPrice.toString() else ""
+            showAddProductDialog = true
+            onResetProductScan()
         }
     }
 
@@ -178,7 +220,8 @@ fun OperationsScreen(
                     prefillType = TxType.INCOME
                     showAddTxDialog = true
                 },
-                onMarkTxPaid = onMarkTxPaid
+                onMarkTxPaid = onMarkTxPaid,
+                onAskFinFollowUp = onAskFinInvoiceFollowUp
             )
             1 -> PosSalesTab(
                 state = state,
@@ -186,7 +229,18 @@ fun OperationsScreen(
             )
             2 -> InventoryTab(
                 state = state,
-                onAddProductClick = { showAddProductDialog = true },
+                productScanState = productScanState,
+                onScanProductLabelClick = {
+                    productLabelPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                onAddProductClick = {
+                    prefillProdName = ""
+                    prefillProdSku = ""
+                    prefillProdCategory = "General"
+                    prefillProdCost = ""
+                    prefillProdSell = ""
+                    showAddProductDialog = true
+                },
                 onAdjustStock = onAdjustStock
             )
         }
@@ -230,6 +284,11 @@ fun OperationsScreen(
 
     if (showAddProductDialog) {
         AddProductDialog(
+            initialName = prefillProdName,
+            initialSku = prefillProdSku,
+            initialCategory = prefillProdCategory,
+            initialCost = prefillProdCost,
+            initialSell = prefillProdSell,
             onDismiss = { showAddProductDialog = false },
             onSave = { name, sku, cat, sup, wh, cost, sell, qty, low ->
                 onAddProduct(name, sku, cat, sup, wh, cost, sell, qty, low)
@@ -248,7 +307,8 @@ private fun FinanceTab(
     onCheckExportQuota: (String) -> Boolean,
     onScanReceiptClick: () -> Unit,
     onNewTxClick: () -> Unit,
-    onMarkTxPaid: (String) -> Unit
+    onMarkTxPaid: (String) -> Unit,
+    onAskFinFollowUp: (BusinessTransaction) -> Unit
 ) {
     var filterType by remember { mutableStateOf<TxType?>(null) }
     val context = LocalContext.current
@@ -433,6 +493,12 @@ private fun FinanceTab(
                                     TextButton(onClick = { onMarkTxPaid(tx.id) }) {
                                         Text("Mark Paid")
                                     }
+                                    TextButton(
+                                        onClick = { onAskFinFollowUp(tx) },
+                                        modifier = Modifier.testTag("invoice_fin_followup_${tx.id}")
+                                    ) {
+                                        Text("Fin Notice")
+                                    }
                                 }
                             }
                         }
@@ -565,6 +631,8 @@ private fun PosSalesTab(
 @Composable
 private fun InventoryTab(
     state: WorkspaceUiState,
+    productScanState: ProductScanUiState,
+    onScanProductLabelClick: () -> Unit,
     onAddProductClick: () -> Unit,
     onAdjustStock: (String, Long) -> Unit
 ) {
@@ -585,25 +653,49 @@ private fun InventoryTab(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    label = { Text("Search SKU, name, category") },
-                    modifier = Modifier.weight(1f),
-                    singleLine = true
-                )
-                Button(
-                    onClick = onAddProductClick,
-                    modifier = Modifier
-                        .height(54.dp)
-                        .testTag("add_product_button")
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Rounded.Add, contentDescription = "Add Product")
+                    OutlinedTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        label = { Text("Search SKU, name, category") },
+                        modifier = Modifier.weight(1f),
+                        singleLine = true
+                    )
+                    Button(
+                        onClick = onAddProductClick,
+                        modifier = Modifier
+                            .height(54.dp)
+                            .testTag("add_product_button")
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Add Product")
+                    }
+                }
+                OutlinedButton(
+                    onClick = onScanProductLabelClick,
+                    enabled = productScanState !is ProductScanUiState.Scanning,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("scan_product_label_button")
+                ) {
+                    if (productScanState is ProductScanUiState.Scanning) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(Icons.Rounded.DocumentScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Text("Scan Product / Price Label Photo with Fin AI")
+                }
+                if (productScanState is ProductScanUiState.Error) {
+                    Text(
+                        text = productScanState.message,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
             }
         }
@@ -793,16 +885,21 @@ private fun AddTransactionDialog(
 
 @Composable
 private fun AddProductDialog(
+    initialName: String = "",
+    initialSku: String = "",
+    initialCategory: String = "General",
+    initialCost: String = "",
+    initialSell: String = "",
     onDismiss: () -> Unit,
     onSave: (String, String, String, String, String, Double, Double, Long, Long) -> Unit
 ) {
-    var name by remember { mutableStateOf("") }
-    var sku by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("General") }
+    var name by remember { mutableStateOf(initialName) }
+    var sku by remember { mutableStateOf(initialSku) }
+    var category by remember { mutableStateOf(initialCategory.ifBlank { "General" }) }
     var supplier by remember { mutableStateOf("") }
     var warehouse by remember { mutableStateOf("Main Hub") }
-    var costText by remember { mutableStateOf("") }
-    var sellText by remember { mutableStateOf("") }
+    var costText by remember { mutableStateOf(initialCost) }
+    var sellText by remember { mutableStateOf(initialSell) }
     var qtyText by remember { mutableStateOf("10") }
 
     AlertDialog(
